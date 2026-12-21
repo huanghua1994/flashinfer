@@ -114,11 +114,12 @@ def cdiv(a, b):
     return (a + b - 1) // b
 
 
-def two_cta_down(m, topk, h, i, experts):
+def two_cta_down(m, topk, h, i, experts, *, mx=False):
     """Long batches, unfused: whether the down GEMM (N = h = H, K = i = I) runs as weight-major CTA pairs
     (``GroupedGemm(two_cta=True)``, wm2: MMAs of 256 weight rows x 128 tokens, each CTA loading half of the tokens and
-    storing its 128 weight rows' outputs), with a K loop longer than one stage of K 512 (I = 512, Qwen3.6-35B: no
-    gain), from these routes per expert on average: DOWN_PAIR_RPE at H >= 4096 and I >= 2048, else DOWN_MMA_RPE at
+    storing its 128 weight rows' outputs). Amortize the pair handshake
+    over at least four K128 steps for MX or more than one K512 step for NVFP4.
+    Use these routes per expert on average: DOWN_PAIR_RPE at H >= 4096 and I >= 2048, else DOWN_MMA_RPE at
     H >= 2048 and twice DOWN_MMA_RPE at H < 2048 (Nemotron 3 Super's H = 1024: the pairs are slower below that). From
     DOWN_MMA_RPE the MMAs rather than the weights' DRAM traffic bound the down GEMM and the pairs are faster at any
     clock. From DOWN_PAIR_RPE to DOWN_MMA_RPE, at H >= 4096 and I >= 2048, they are 1.3-3% faster in the steady state
@@ -134,7 +135,8 @@ def two_cta_down(m, topk, h, i, experts):
         if h >= 4096 and i >= 2048
         else DOWN_MMA_RPE
     )
-    return h % 256 == 0 and i > 512 and rpe >= need
+    enough_k = i >= 4 * 128 if mx else i > 512
+    return h % 256 == 0 and enough_k and rpe >= need
 
 
 def padded_rows(m, topk, experts, tile):
@@ -178,16 +180,16 @@ def mx_gather_32(m, topk, experts):
     return 0.5 * math.erfc((32.5 - mean) / (sd * math.sqrt(2))) <= 0.10
 
 
-def mx_promote_gate_up(m, topk, experts, local_experts, n, k, sms):
+def mx_promote_weights(m, topk, experts, local_experts, n, k, sms):
     """Amortize the per-CTA TMA descriptor copy over the weight stream.
 
-    256-byte promotion starts to pay for a tile of at least 256 KiB
+    256-byte promotion starts to pay for a tile of at least 128 KiB
     and at least 2 MiB of packed weights per SM. Estimate the number
     of local experts touched by independent, uniform top-k choices.
     """
     # Each packed row should span whole promotion units. Otherwise
     # successive rows alternate between aligned and half-unit starts.
-    if (k // 2) % 256 or 128 * k // 2 < 256 * 1024:
+    if (k // 2) % 256 or 128 * k // 2 < 128 * 1024:
         return False
     active = local_experts * (1 - (1 - topk / experts) ** m)
     return active * n * k / 2 >= sms * (2 * 1024**2)

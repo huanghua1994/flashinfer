@@ -544,6 +544,9 @@ def test_mx_paired_projections(e, h, inter, fused):
     [
         (48, 4096, 2304, True),
         (48, 4096, 2304, False),
+        # Both short projections copy their weight descriptors during PDL.
+        (48, 4096, 4096, True),
+        (48, 4096, 4096, False),
         (128, 1536, 512, True),
         (128, 1536, 512, False),
         (48, 5120, 2048, True),
@@ -629,6 +632,105 @@ def test_mx_projection_replay(e, h, inter, fused):
     torch.cuda.current_stream().wait_stream(stream)
 
 
+@pytest.mark.parametrize(
+    "gated,h,inter,fused,wide",
+    [
+        (True, 2048, 512, False, False),
+        (True, 2048, 640, False, False),
+        (False, 2048, 768, False, False),
+        (True, 2048, 896, False, False),
+        (True, 5120, 2048, True, True),
+        (True, 5120, 2048, False, True),
+        (True, 5120, 2560, False, True),
+        (False, 2048, 2688, True, True),
+    ],
+)
+def test_mx_down_pair_routes(gated, h, inter, fused, wide):
+    """Exercise the independent down pair and exact multi-route wide stores."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
+
+    e, topk, m = 64, 8, 1536 if wide else 1024
+    act = SwiGLU() if gated else ReLU2()
+    layer = CuteMoE(
+        e,
+        topk,
+        h,
+        inter,
+        max_tokens=m,
+        activation=act,
+        enable_pdl=True,
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+    )
+    g = layer._geometry(m)
+    assert g["wm_dn"] and not g["dpair"] and g["mx_wide"] == wide
+    if not wide:
+        assert not g["two"] and not g["wm_gu"]
+
+    # Each expert contributes one exact product per column. Vary signs
+    # across both CTA ranks and expert IDs. All partial sums fit in BF16.
+    cfg = FireflyMxfp8Mxfp4Config()
+    cols = torch.arange(h, device="cuda")
+    signs = 1 - 2 * ((cols // 128) % 2)
+    w1 = torch.zeros(2, (1 + gated) * inter, h, device="cuda", dtype=torch.bfloat16)
+    w1[:, :inter, 32] = 1
+    if gated:
+        w1[:, inter:, 0] = 1
+    w2 = torch.zeros(2, h, inter, device="cuda", dtype=torch.bfloat16)
+    w2[0, :, -1] = signs
+    w2[1, :, -1] = -signs
+    view = cfg.prepare_weights(
+        w1,
+        w2,
+        num_local_experts=2,
+        hidden_size=h,
+        intermediate_size=inter,
+        activation=act,
+    )
+    for key in ("w1", "w1_sf", "w2", "w2_sf"):
+        v = view[key]
+        view[key] = v.repeat(e // 2, *([1] * (v.ndim - 1)))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        row = torch.arange(m, device="cuda", dtype=torch.int32)
+        slot = torch.arange(topk, device="cuda", dtype=torch.int32)
+        ids = (row[:, None] + slot) % e
+        weights = torch.full((m, topk), 1 / 16, device="cuda")
+        weights[:, 0] = 9 / 16
+        x = torch.zeros(m, h, device="cuda", dtype=torch.bfloat16)
+        x[:, 0] = 32
+        x[:, 32] = 1
+        q, sf = cfg.prepare_activations(x)
+        route = dict(topk_ids=ids, topk_weights=weights)
+        layer(q, sf, None, view, **route)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(q, sf, None, view, **route)
+        for shift in (0, 1):
+            # Concentrating half the routes leaves empty second blocks.
+            if shift:
+                ids[: m // 2] = slot
+                ids.add_(1).remainder_(e)
+                weights[:, 0], weights[:, 1] = 1 / 16, 9 / 16
+            # Switching between 1 and 3 changes both E4M3 and UE8M0 bytes.
+            value = 1 + 2 * ((row + shift) % 2)
+            x[:, 32] = value
+            new_q, new_sf = cfg.prepare_activations(x)
+            assert not torch.equal(q.view(torch.uint8), new_q.view(torch.uint8))
+            assert not torch.equal(sf.view(torch.uint8), new_sf.view(torch.uint8))
+            q.copy_(new_q)
+            sf.copy_(new_sf)
+            graph.replay()
+            mid = 32 * value if gated else value.square()
+            combined = ((1 - 2 * (ids % 2)) * weights).sum(1) * mid
+            assert torch.equal(y, (combined[:, None] * signs).bfloat16())
+    torch.cuda.current_stream().wait_stream(stream)
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_mx_relu_paired_tail(fused):
     """Check both weight halves and the final 128-column projection."""
@@ -657,6 +759,8 @@ def test_mx_relu_paired_tail(fused):
     channel = torch.arange(inter, device="cuda")
     expert = torch.arange(e, device="cuda")
     factor = torch.exp2(((channel // 32 + expert[:, None]) % 5 - 2).float())
+    # Distinguish both halves of each packed block as well as adjacent scales.
+    factor *= torch.exp2(-(channel % 5).float())
     w1 = torch.zeros(e, inter, h, device="cuda", dtype=torch.bfloat16)
     w2 = torch.zeros(e, h, inter, device="cuda", dtype=torch.bfloat16)
     w1[:, :, 0] = factor
