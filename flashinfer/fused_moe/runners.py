@@ -5806,42 +5806,18 @@ class CuteDslRunner(MoERunner):
 
 
 # ---------------------------------------------------------------------------
-# Firefly — experimental per-token NVFP4 MoE for SM100/SM103 (CuTe DSL)
+# Firefly — experimental block-scaled MoE (CuTe DSL)
 # ---------------------------------------------------------------------------
 
 
-class FireflyNvfp4Runner(MoERunner):
-    """Run :mod:`flashinfer.experimental.firefly` from the unified packs.
+class _FireflyRunner(MoERunner):
+    """One shared Firefly workspace per configuration, device and hidden size."""
 
-    One ``CuteMoE`` per hidden size serves every batch size up to
-    ``tune_max_num_tokens`` with one workspace; its kernels choose their
-    schedule from the batch size, so there is a single tactic. The weights
-    come with each call (the ``"firefly_nvfp4"`` view), so the runners of all
-    the layers of a configuration share one ``CuteMoE`` and its workspace
-    (``firefly.moe.shared_moe``), allocated on the first forward. Per-token or per-tensor activations
-    (``QuantConfig(per_token_scale=)``; ``None`` is per-tensor), one ``CuteMoE``
-    mode per runner.
-    """
-
-    backend_key = "firefly_nvfp4"
-    supports_per_token_scale = True
-    # The kernels read topk_ids / topk_weights as given; no in-kernel router.
+    mx = False
     supported_routing_modes = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
     )
-    supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
-    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
-        SwiGLU,
-        SwiGLUStep,
-        GeGLU,
-        GeGLUTanh,
-        SiTU,
-        ReLU2,
-    )
-    # The kernels never read the FLASHINFER_NVFP4_4OVER6* environment, so an
-    # explicit ``None`` is honored; _check_support() rejects a resolved recipe.
-    supports_nvfp4_4over6 = True
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -5866,8 +5842,14 @@ class FireflyNvfp4Runner(MoERunner):
             raise NotImplementedError(
                 f"{type(self).__name__} requires do_finalize=True."
             )
-        check_nvfp4_4over6(quant.nvfp4_4over6)
-        as_activation(self.config.activation)  # e.g. SiTU's clamp_limit
+        activation = as_activation(self.config.activation)
+        if self.mx:
+            if isinstance(self.config.activation, SwiGLU) and not activation.plain:
+                raise NotImplementedError(
+                    "Firefly MX supports only plain SwiGLU or ReLU2"
+                )
+        else:
+            check_nvfp4_4over6(quant.nvfp4_4over6)
         routing = self.config.routing
         # H comes with the pack; 256 passes the hidden-size rule here.
         try:
@@ -5884,7 +5866,14 @@ class FireflyNvfp4Runner(MoERunner):
         # The hidden size comes with the pack: one that CuteMoE rejects
         # (H % 256 != 0) drops this candidate before packing.
         q = act.hidden_states_q
-        return q.ndim == 2 and q.shape[1] * 2 % 256 == 0
+        if self.mx:
+            return (
+                q.ndim == 2
+                and q.dtype == torch.float8_e4m3fn
+                and q.shape[1] > 0
+                and q.shape[1] % 256 == 0
+            )
+        return q.ndim == 2 and q.shape[1] > 0 and q.shape[1] * 2 % 256 == 0
 
     def _build(self) -> None:
         from ..api_logging import warn_experimental_backend_once
@@ -5912,6 +5901,7 @@ class FireflyNvfp4Runner(MoERunner):
                 activation=self.config.activation,
                 enable_pdl=self.config.execution.enable_pdl,
                 per_token_scale=bool(self.config.quant.per_token_scale),
+                mx=self.mx,
                 local_expert_offset=experts.local_expert_offset,
                 local_num_experts=experts.local_num_experts,
                 device=self.device,
@@ -5933,12 +5923,7 @@ class FireflyNvfp4Runner(MoERunner):
     def pack_inputs(
         self, act: MoEActivationPack, weights: MoEWeightPack
     ) -> List[torch.Tensor]:
-        """Inputs: hidden_states_q, hidden_states_scale, per_token_scale (None
-        for per-tensor activations), topk_ids, topk_weights, the six view
-        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs), the view's split copies
-        (w1d, w1d_sf, w2d, w2d_sf; None without, see
-        ``FireflyNvfp4Config.prepare_weights(localize=)``) and the BF16 output
-        buffer."""
+        """Pack the precomputed routes, native weight tensors and output buffer."""
         self._require_built()
         self._validate_pack_contract(act)
         v = weights.get_view(self.backend_key)
@@ -5950,6 +5935,31 @@ class FireflyNvfp4Runner(MoERunner):
             type(self).__name__,
             allowed_weights_dtypes=(torch.float32, torch.bfloat16, torch.float16),
         )
+        if self.mx:
+            q, sf = act.hidden_states_q, act.hidden_states_scale
+            if not self._accepts_shape(act) or (
+                sf is None
+                or sf.shape != (num_tokens, q.shape[1] // 32)
+                or sf.dtype not in (torch.float8_e4m3fn, torch.uint8)
+            ):
+                raise ValueError("Expected MXFP8 [M,H] with linear UE8M0 [M,H/32]")
+            if (
+                set(v) != {"w1", "w1_sf", "w2", "w2_sf", "gated"}
+                or v["gated"] != self.config.activation.is_gated
+            ):
+                raise ValueError("Expected matching Firefly MXFP4 weight view")
+            return [
+                q,
+                sf,
+                None,
+                act.topk_ids,
+                act.topk_weights,
+                v["w1"],
+                v["w1_sf"],
+                v["w2"],
+                v["w2_sf"],
+                q.new_empty(q.shape, dtype=torch.bfloat16),
+            ]
         per_token = bool(self.config.quant.per_token_scale)
         if act.hidden_states_scale is None or (
             per_token and act.per_token_scale is None
@@ -6001,7 +6011,18 @@ class FireflyNvfp4Runner(MoERunner):
     ) -> torch.Tensor:
         self._require_built()
         q, sf, gs, ids, wts, *w, out = inputs
-        moe = self._moe_for(q.shape[1] * 2)
+        moe = self._moe_for(q.shape[1] if self.mx else q.shape[1] * 2)
+        weights = (
+            dict(
+                w1=w[0],
+                w1_sf=w[1],
+                w2=w[2],
+                w2_sf=w[3],
+                gated=self.config.activation.is_gated,
+            )
+            if self.mx
+            else self._kernel_weights(*w)
+        )
         if do_preparation:
             # Build the batch size's plan (compiling its kernels) and the direct
             # path's descriptors of these weights without a launch.
@@ -6009,18 +6030,57 @@ class FireflyNvfp4Runner(MoERunner):
                 moe.warmup(
                     [q.shape[0]],
                     weights_dtypes=(wts.dtype,),
-                    weights=self._kernel_weights(*w),
+                    weights=weights,
                 )
             return out
         return moe(
             q,
             sf,
             gs,
-            self._kernel_weights(*w),
+            weights,
             topk_ids=ids,
             topk_weights=wts,
             out=out,
         )
+
+
+class FireflyNvfp4Runner(_FireflyRunner):
+    """Run :mod:`flashinfer.experimental.firefly` from the unified packs.
+
+    One ``CuteMoE`` per hidden size serves every batch size up to
+    ``tune_max_num_tokens`` with one workspace; its kernels choose their
+    schedule from the batch size, so there is a single tactic. The weights
+    come with each call (the ``"firefly_nvfp4"`` view), so the runners of all
+    the layers of a configuration share one ``CuteMoE`` and its workspace
+    (``firefly.moe.shared_moe``), allocated on the first forward. Per-token or per-tensor activations
+    (``QuantConfig(per_token_scale=)``; ``None`` is per-tensor), one ``CuteMoE``
+    mode per runner.
+    """
+
+    backend_key = "firefly_nvfp4"
+    supports_per_token_scale = True
+    # The kernels read topk_ids / topk_weights as given; no in-kernel router.
+    supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+        SwiGLUStep,
+        GeGLU,
+        GeGLUTanh,
+        SiTU,
+        ReLU2,
+    )
+    # The kernels never read the FLASHINFER_NVFP4_4OVER6* environment, so an
+    # explicit ``None`` is honored; _check_support() rejects a resolved recipe.
+    supports_nvfp4_4over6 = True
+
+
+class FireflyMxfp8Mxfp4Runner(_FireflyRunner):
+    """Experimental mixed MX Firefly backend with explicit weight views."""
+
+    mx = True
+    backend_key = "firefly_mxfp8_mxfp4"
+    supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.MXFP8),)
+    supported_activation_classes = (SwiGLU, ReLU2)
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,8 @@
-# Firefly: NVFP4 routed MoE for SM100 / SM103 / SM107 (experimental)
+# Firefly routed MoE (experimental)
 
 This backend is experimental and may change or be removed without
-compatibility guarantees. Listing `FireflyNvfp4Config()` among the
+compatibility guarantees. Listing `FireflyNvfp4Config()` or
+`FireflyMxfp8Mxfp4Config()` among the
 `MoEConfig` backend candidates (`flashinfer.fused_moe`) is the explicit
 opt-in and emits FlashInfer's experimental backend warning once. Firefly is
 never part of the default candidate list: a `MoELayer` that does not list it
@@ -10,6 +11,28 @@ any listed backend: with other eligible candidates whose weight views are
 prepared, the layer times each one (CUDA graph replays) and keeps the fastest
 per input shape, which can be Firefly; the autotuner has a single tactic to
 choose for it. Tracking issue: flashinfer-ai/flashinfer#9994.
+
+## MXFP8 activations and MXFP4 weights
+
+Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
+`QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)`.
+
+| Property | MX contract |
+| --- | --- |
+| Activation pack | E4M3 `[M, H]` and linear UE8M0 `[M, H/32]` in `uint8` or raw `float8_e4m3fn` bytes |
+| Weights | Register the result of `prepare_weights` under `"firefly_mxfp8_mxfp4"`. The inputs are canonical BF16 experts with gated W1 in up, gate order. The view holds E2M1 values and one UE8M0 scale per 32 values. |
+| Activations | Plain `SwiGLU()` or `ReLU2()`. The intermediate is rounded to BF16 and quantized to MXFP8 before the down projection. |
+| Routing and output | Both precomputed routing modes, local expert subsets, PDL, the same shape rules and both BF16 finalize modes as NVFP4 |
+| Unsupported | Per-token scales, swizzled input scales, checkpoint views, locality placement, split weights, fused shared experts, in-kernel routing and unfinalized output |
+
+Use `prepare_activations` for CUDA BF16 input. Long batches stage an
+entire FP8 activation row per padded route in a shared workspace. This
+buffer uses `padded_rows * H` bytes. Independent reduction also reserves
+BF16 routed rows. The workspace holds each buffer's maximum size over
+all batches up to `tune_max_num_tokens`. Choose that ceiling to fit the
+intended workload.
+
+## NVFP4 activations and weights
 
 Firefly runs the routed experts of a MoE layer on datacenter Blackwell and
 Rubin (tested on B200/SM100, GB300/SM103 and VR NVL72/SM107) from per-token or per-tensor NVFP4
@@ -25,7 +48,7 @@ for two N tiles through the MMA's A collector, in SM107's 576 TMEM columns:
 `schedule_sm107.wide_down_pairs`) and other CTA-pair limits in the long batches', and
 fewer batches on the direct path (`moe.py`).
 
-## Contract
+### NVFP4 contract
 
 | | |
 | --- | --- |

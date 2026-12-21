@@ -163,6 +163,37 @@ def rotate_w256(m, topk, experts):
     return 0
 
 
+def mx_relu_short(m, topk, k, experts, capacity):
+    """Keep 64-row tiles while the 128-row path wastes too many rows.
+
+    The 256-column projection streams 128 activation rows and 256
+    unpacked weight rows per K128 step. With at least two pipeline
+    turns, the short path tolerates more work on the last tile than
+    the packed FP4 pipeline. The measured crossover moves from 52 to
+    56 average rows per expert after the third turn.
+    """
+    stages = (capacity - 2048) // ((128 + 256) * 128 + 3 * 512)
+    turns = k // (128 * stages)
+    return turns >= 2 and m * topk < (52 if turns == 2 else 56) * experts
+
+
+def mx_relu_pairs(m, topk, k, experts, capacity):
+    """A pair shares a 256-column ReLU projection over 256 rows.
+
+    The pair saves one weight load for every two row tiles. It also
+    rounds expert counts up to 256 and needs a cluster handshake. Keep
+    padding inflation within 10% and require two full pipeline turns
+    to amortize the handshake. Each CTA stages 128 weight rows and
+    128 tokens with one weight scale atom per half of the N tile.
+    """
+    stage_bytes = 2 * 128 * 128 + 3 * 512
+    stages = (capacity - 2048) // stage_bytes
+    if k < 2 * stages * 128:
+        return False
+    single = padded_rows(m, topk, experts, 128)
+    return padded_rows(m, topk, experts, 256) <= 1.10 * single
+
+
 def two_cta_gate_up(m, topk, k, experts):
     """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to 256
     rows, except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``: 128; the down GEMM skipping the
@@ -262,6 +293,28 @@ DIRECT_CTA_BYTES = 2048
 
 def _direct_slots(sms, sm_smem, stages, stage_bytes=DIRECT_STAGE_BYTES):
     return sms * (sm_smem // (stages * stage_bytes + DIRECT_CTA_BYTES))
+
+
+def direct_mx_stages(routes, rows, k, sms, sm_smem):
+    """Choose the deepest K128 pipeline among the fewest resident waves.
+
+    One stage holds 128 unpacked weight rows, 16 activation rows and two
+    scale atoms. Reserve two KiB for alignment, barriers and scratch.
+    Limit the depth to keep room for a second CTA on the SM.
+    """
+    stage = (128 + 16) * 128 + 2 * 512
+    depth = min(k // 128, (sm_smem // 2 - 2048) // stage)
+    blocks = routes * (rows // 128)
+    if depth < 2:
+        return 0
+    # Keep one wave at full depth for streaming operands. A short
+    # operand fitting entirely in the pipeline may trade depth for slots.
+    for s in range(depth, 1, -1):
+        if blocks <= sms * (sm_smem // (s * stage + 2048)):
+            return s
+        if depth < k // 128:
+            break
+    return 0
 
 
 def direct_unit_stages(m, n, topk, k, sms, sm_smem):

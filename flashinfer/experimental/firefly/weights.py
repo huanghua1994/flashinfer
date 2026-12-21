@@ -87,6 +87,11 @@ def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:
         raise TypeError(
             f"swizzle_blockscale expects torch.float8_e4m3fn, got {scale.dtype}"
         )
+    return _swizzle_bytes(scale)
+
+
+def _swizzle_bytes(scale: torch.Tensor) -> torch.Tensor:
+    """Permute scale bytes without converting the floating point encoding."""
     ndim = scale.ndim
     if ndim == 2:
         scale = scale.unsqueeze(0)
@@ -475,3 +480,86 @@ def prepare_view(
         w1_bf16, w2_bf16, w1_order="up_gate", gated=gated, device=device
     )
     return weight_view(localize_weights(w, localize), gated)
+
+
+def _mx_source(x: torch.Tensor) -> torch.Tensor:
+    """The quantizers use aligned vector loads even for contiguous slices."""
+    if x.is_contiguous() and x.data_ptr() % 16 == 0:
+        return x
+    return x.clone(memory_format=torch.contiguous_format)
+
+
+def prepare_mxfp8_input(x: torch.Tensor):
+    """Prepare E4M3 rows and a linear UE8M0 byte view for the unified pack."""
+    from flashinfer import mxfp8_quantize
+
+    if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % 256:
+        raise ValueError("Expected [M,H] with positive H divisible by 256")
+    if x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise TypeError("Firefly MX activation preparation requires CUDA BF16 input")
+    m, h = x.shape
+    if not m:
+        return (
+            x.new_empty((0, h), dtype=torch.float8_e4m3fn),
+            x.new_empty((0, h // 32), dtype=torch.float8_e4m3fn),
+        )
+    with torch.cuda.device(x.device):
+        q, sf = mxfp8_quantize(_mx_source(x), is_sf_swizzled_layout=False)
+    return q, sf.view(torch.float8_e4m3fn).reshape(m, h // 32)
+
+
+def prepare_mxfp4_view(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation=None,
+    device=None,
+) -> dict:
+    """Canonical BF16 weights to packed E2M1 and swizzled UE8M0, one scale per 32 values."""
+    from flashinfer import SfLayout, mxfp4_quantize
+
+    from .activation import ReLU2, SwiGLU, as_activation
+
+    act = as_activation(activation)
+    gated = isinstance(act, SwiGLU) and act.plain
+    if not gated and not isinstance(act, ReLU2):
+        raise ValueError("Firefly MX supports plain SwiGLU and ReLU2")
+    e, h, inter = num_local_experts, hidden_size, intermediate_size
+    n = 2 * inter if gated else inter
+    if min(e, h, inter) <= 0 or h % 256 or inter % 128:
+        raise ValueError(
+            "Expected positive E, H, I with H divisible by 256 and I by 128"
+        )
+    if w1_bf16.shape != (e, n, h) or w2_bf16.shape != (e, h, inter):
+        raise ValueError(f"Expected W1 {(e, n, h)} and W2 {(e, h, inter)}")
+    if w1_bf16.dtype != torch.bfloat16 or w2_bf16.dtype != torch.bfloat16:
+        raise TypeError("Firefly MX weight preparation requires BF16 experts")
+    if device is None:
+        device = w1_bf16.device if w1_bf16.is_cuda else torch.device("cuda")
+
+    def pack(source, gate_up):
+        # Bound temporary memory independently of the total number of experts.
+        _, rows, k = source.shape
+        q = torch.empty((e, rows, k // 2), device=device, dtype=torch.uint8)
+        sf = torch.empty((e, rows, k // 32), device=device, dtype=torch.uint8)
+        for first in range(0, e, 16):
+            chunk = _mx_source(source[first : first + 16].to(device))
+            values, scales = mxfp4_quantize(
+                chunk.flatten(0, 1), sfLayout=SfLayout.layout_linear
+            )
+            values = values.view(torch.uint8).reshape(-1, rows, k // 2)
+            scales = scales.view(torch.uint8).reshape(-1, rows, k // 32)
+            if gate_up:
+                values = interleave_gate_up(swap_halves(values))
+                scales = interleave_gate_up(swap_halves(scales))
+            q[first : first + 16].copy_(values)
+            sf[first : first + 16].copy_(_swizzle_bytes(scales))
+        return q, sf
+
+    with torch.cuda.device(device):
+        w1, w1_sf = pack(w1_bf16, gated)
+        w2, w2_sf = pack(w2_bf16, False)
+    return dict(w1=w1, w1_sf=w1_sf, w2=w2, w2_sf=w2_sf, gated=gated)

@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-# Experimental backend "firefly": the per-token NVFP4 routed MoE for SM100 /
-# SM103 (datacenter Blackwell) and SM107 (Rubin), written in CuTe DSL. The
-# stable entry point is ``MoELayer`` with ``FireflyNvfp4Config``
-# (flashinfer.fused_moe), whose runner imports this package on first use.
+# Experimental Firefly routed MoE in CuTe DSL. The unified MoELayer
+# imports the selected backend on first use. FireflyNvfp4Config uses NVFP4
+# for both operands. FireflyMxfp8Mxfp4Config uses E4M3 activation rows,
+# packed E2M1 weights and UE8M0 block scales (weights.prepare_mxfp4_view).
 #
 # - ``moe.CuteMoE(E, topk, H, I, max_tokens)``: the MoE for every batch size up
 #   to max_tokens (one workspace); called with the per-token NVFP4 input

@@ -28,6 +28,8 @@ class RouteInput:
     (per-tensor input, ``moe.CuteMoE(per_token_scale=False)``): no row scale is copied (the direct gate/up's
     ``unit_a_gs``)."""
 
+    mx = False
+
     def __init__(
         self,
         k,
@@ -38,7 +40,10 @@ class RouteInput:
         base=0,
         win_dtype=Float32,
         row_scales=True,
+        mx=False,
     ):
+        if mx:
+            self.mx = True
         self.row_scales = row_scales
         self.base = base  # expert parallelism: local expert = id - base (num_experts: the local ones)
         assert k % 64 == 0
@@ -96,15 +101,17 @@ class RouteInput:
         count: Int32,
     ):
         K = self.k
-        NQ, NS = K // 32, K // 64
+        NQ, NS = (K // 16, K // 128) if self.mx else (K // 32, K // 64)
         pid, _, _ = cute.arch.block_idx()
         lane, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
         qv, sw, gs = load_row(
-            q_in, sf_in, gs_in, pid, lane, K, 32, row_scale=self.row_scales
+            q_in, sf_in, gs_in, pid, lane, K, 32, row_scale=self.row_scales, mx=self.mx
         )
-        store_chunks(st_v4, q_ptr.toint() + Int64(pid) * (K // 2), qv, lane, 32, NQ, 16)
+        store_chunks(
+            st_v4, q_ptr.toint() + Int64(pid) * (16 * NQ), qv, lane, 32, NQ, 16
+        )
         # 1-row tiles: word w (blocks 4 w .. 4 w + 3) at row * (K / 64 * 512) + w * 512
         store_chunks(
             st_u32, sf_ptr.toint() + Int64(pid) * (NS * 512), sw, lane, 32, NS, 512

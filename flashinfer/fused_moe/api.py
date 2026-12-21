@@ -2862,6 +2862,71 @@ class CuteDslConfig:
 
 
 @dataclass(frozen=True)
+class FireflyMxfp8Mxfp4Config:
+    """Experimental Firefly routed MoE with MXFP8 activations and MXFP4 weights.
+
+    Explicitly list this backend in ``BackendOptions.candidates`` and register
+    its view under ``"firefly_mxfp8_mxfp4"``. Supports precomputed routes on
+    SM100 and SM103, plain SwiGLU or ReLU2 and a finalized BF16 output.
+    E4M3 activations use linear UE8M0 scales (uint8 or raw float8_e4m3fn
+    bytes) per 32 values. The intermediate is rounded to BF16, then
+    quantized to MXFP8. Prepare ordinary weights from BF16 experts.
+    Checkpoint views, split weights and locality placement are unsupported.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in (100, 103)
+
+    @staticmethod
+    def _quant(quant: Optional[QuantConfig]) -> QuantConfig:
+        if quant is None:
+            return QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+        if (
+            quant.pair != (QuantFormat.MXFP4, QuantFormat.MXFP8)
+            or quant.output != QuantFormat.BF16
+            or quant.swizzled_scale_factors
+            or quant.per_token_scale
+        ):
+            raise ValueError("Firefly MX requires MXFP4×MXFP8 with linear block scales")
+        return quant
+
+    @staticmethod
+    def prepare_activations(hidden_states_bf16, *, quant: Optional[QuantConfig] = None):
+        """Return E4M3 rows and linear UE8M0 scale bytes."""
+        from ..experimental.firefly.weights import prepare_mxfp8_input
+
+        FireflyMxfp8Mxfp4Config._quant(quant)
+        return prepare_mxfp8_input(hidden_states_bf16)
+
+    @staticmethod
+    def prepare_weights(
+        w1_bf16,
+        w2_bf16,
+        *,
+        quant: Optional[QuantConfig] = None,
+        num_local_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        activation: Optional[ActivationConfig] = None,
+        device=None,
+    ):
+        """Quantize canonical BF16 experts and interleave the gated projection."""
+        from ..experimental.firefly.weights import prepare_mxfp4_view
+
+        FireflyMxfp8Mxfp4Config._quant(quant)
+        return prepare_mxfp4_view(
+            w1_bf16,
+            w2_bf16,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+        )
+
+
+@dataclass(frozen=True)
 class FireflyNvfp4Config:
     """Firefly: NVFP4×NVFP4 routed MoE on SM100 / SM103 / SM107 in CuTe DSL
     (experimental backend :mod:`flashinfer.experimental.firefly`).
@@ -5575,6 +5640,7 @@ BackendConfigType = Union[
     CutlassW4A8Config,
     CutlassHummingConfig,
     CuteDslConfig,
+    FireflyMxfp8Mxfp4Config,
     FireflyNvfp4Config,
     SM12xFp8Config,
     SpecializedFp8BlockConfig,
@@ -5636,6 +5702,7 @@ ALL_BACKEND_CONFIGS = (
     CutlassW4A8Config,
     CutlassHummingConfig,
     CuteDslConfig,
+    FireflyMxfp8Mxfp4Config,
     FireflyNvfp4Config,
     SM12xFp8Config,
     SpecializedFp8BlockConfig,

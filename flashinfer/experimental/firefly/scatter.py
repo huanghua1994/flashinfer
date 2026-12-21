@@ -106,13 +106,14 @@ def load_row(
     rows=True,
     row_scale=True,
     scales=True,
+    mx=False,
 ):
-    """Thread tp of TH: chunks tp + TH j of the token's FP4 row (16 bytes, clamped to the last chunk), words
-    tp + TH j of its linear block scales (clamped; ``scales`` False: none) and its row scale (``row_scale`` False,
-    per-tensor input: none loaded, 1)."""
-    NQ, NS = K // 32, K // 64
-    qrow = q_in.toint() + Int64(token) * (K // 2)
-    srow = sf_in.toint() + Int64(token) * (K // 16)
+    """Thread tp of TH: chunks tp + TH j of the token's quantized row (16 bytes, clamped to the last chunk), words
+    tp + TH j of its linear block scales (clamped) and its row scale (``row_scale`` False, per-tensor input: none
+    loaded, 1)."""
+    NQ, NS = (K // 16, K // 128) if mx else (K // 32, K // 64)
+    qrow = q_in.toint() + Int64(token) * (NQ * 16)
+    srow = sf_in.toint() + Int64(token) * (NS * 4)
     qv = (
         [
             ld_v4(
@@ -176,16 +177,17 @@ def _scatter_store(
     sf_linear: cutlass.Constexpr,
     fused: cutlass.Constexpr,
     row_scale: cutlass.Constexpr = True,
+    mx: cutlass.Constexpr = False,
 ):
     """Scatter: the token's copies (thread t of 64) into its routed row ``row`` of slot ``slot`` (the row scale only
     with ``row_scale``)."""
-    NQ, NS = K // 32, K // 64
-    store_chunks(st_v4, qb + Int64(row) * (K // 2), qv, t, 64, NQ, 16)
+    NQ, NS = (K // 16, K // 128) if mx else (K // 32, K // 64)
+    store_chunks(st_v4, qb + Int64(row) * (NQ * 16), qv, t, 64, NQ, 16)
     if cutlass.const_expr(rowtok):
         if t == 0:
             st_u32(sb + Int64(row) * 4, Uint32(token))
     elif cutlass.const_expr(sf_linear):
-        store_chunks(st_u32, sb + Int64(row) * (K // 16), sw, t, 64, NS, 4)
+        store_chunks(st_u32, sb + Int64(row) * (NS * 4), sw, t, 64, NS, 4)
     else:
         # 128x4-packed layout of BM-row tiles: word w (blocks 4 w .. 4 w + 3) of tile row srow at
         # srow / 128 * (K / 64 * 512) + w * 512 + srow % 32 * 16 + srow % 128 / 32 * 4
@@ -247,6 +249,8 @@ class Scatter:
             (``moe.CuteMoE(per_token_scale=False)``: none, the gate/up's ``unit_a_gs``).
     """
 
+    mx = False
+
     def __init__(
         self,
         k,
@@ -261,7 +265,10 @@ class Scatter:
         early=False,
         base=0,
         row_scales=True,
+        mx=False,
     ):
+        if mx:
+            self.mx = True
         assert k % 64 == 0, f"hidden size {k} must be a multiple of 64"
         # early (block_m 64): the gate/up places the tiles itself (GroupedGemm place_tiles 2): trigger right after the
         # wait, write no tile table (the rows and inverse as without early)
@@ -377,7 +384,7 @@ class Scatter:
 
         # ---- the token's row (an input of the MoE, not written by the routing kernels)
         qv, sw, gs = load_row(
-            q_in, sf_in, gs_in, token, t, K, 64, row_scale=self.row_scales
+            q_in, sf_in, gs_in, token, t, K, 64, row_scale=self.row_scales, mx=self.mx
         )
 
         cute.arch.griddepcontrol_wait()  # launch_dependents once the routing is placed (below; early: now)
@@ -439,6 +446,7 @@ class Scatter:
                         sf_linear,
                         fused,
                         rsc,
+                        self.mx,
                     )
 
     @cute.jit
@@ -590,6 +598,8 @@ class ScatterChunks:
     one routing CTA's 16 tokens: 128 routes at topk 8, 96 at topk 6, 160 at topk 10.
     """
 
+    mx = False
+
     def __init__(
         self,
         k,
@@ -604,11 +614,14 @@ class ScatterChunks:
         row_scales=True,
         pairs=False,
         totals_first=False,
+        mx=False,
         block_scales=False,
     ):
         # block_scales: BlockScales writes the block scales (in the 128x4 layout, after this kernel), so this kernel
         # does not copy them (the gate/up as weight-major CTA pairs, GroupedGemm w256)
         self.block_scales = block_scales
+        if mx:
+            self.mx = True
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
@@ -793,7 +806,7 @@ class ScatterChunks:
 
         # ---- every global load first: the token's row (clamped past the last token), the experts' totals and
         # this chunk's offsets (thread e < E), the chunk's ids (thread r < CH)
-        _, sw, gs = load_row(
+        qv, sw, gs = load_row(
             q_in,
             sf_in,
             gs_in,
@@ -801,9 +814,10 @@ class ScatterChunks:
             tp,
             K,
             64,
-            rows=False,
+            rows=self.mx,
             row_scale=self.row_scales,
             scales=not self.block_scales,
+            mx=self.mx,
         )
         wv = Float32(0.0)
         if cutlass.const_expr(self.fused):
@@ -1056,19 +1070,46 @@ class ScatterChunks:
             for slot in cutlass.range_constexpr(T):
                 row = rows_s[p * T + slot]
                 if row >= 0:  # a skipped route has no row
-                    _chunk_store(
-                        sw,
-                        gs,
-                        row,
-                        token,
-                        tp,
-                        qb,
-                        sb,
-                        gb,
-                        K,
-                        rsc,
-                        not self.block_scales,
-                    )
+                    if cutlass.const_expr(self.mx):
+                        # Stage the row once for all FC1 weight tiles. The
+                        # chunk scan already published routing metadata.
+                        _scatter_store(
+                            qv,
+                            sw,
+                            gs,
+                            row,
+                            slot,
+                            token,
+                            tp,
+                            qb,
+                            sb,
+                            gb,
+                            None,
+                            None,
+                            None,
+                            K,
+                            T,
+                            BM,
+                            rowtok=False,
+                            sf_linear=False,
+                            fused=False,
+                            row_scale=False,
+                            mx=True,
+                        )
+                    else:
+                        _chunk_store(
+                            sw,
+                            gs,
+                            row,
+                            token,
+                            tp,
+                            qb,
+                            sb,
+                            gb,
+                            K,
+                            rsc,
+                            not self.block_scales,
+                        )
 
 
 def _store_scale_group(rows, dst, g):

@@ -1,4 +1,8 @@
-"""NVFP4 direct GEMM for M <= 4.
+"""Direct GEMM (M <= 4) for block-scaled routed MoE.
+
+MX uses a K128 stage, four K32 mixed MMAs and one scale per 32 values.
+The activation stays in E4M3 between the projections. The NVFP4 pipeline
+below uses packed E2M1 operands and a scale per 16 values.
 
 One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
 issues the scale copies and MMAs. All four warps read the result from TMEM
@@ -38,6 +42,10 @@ from .gemm import (
     ex2_approx,
     fp4_unit_word,
     mma_idesc,
+    mx_formats,
+    tcgen05_mma_mx,
+    float_to_ue8m0_fast,
+    ue8m0_to_inv_scale_fast,
     prefetch_tensormap,
     gmem_bf16,
     smem_ptr,
@@ -95,10 +103,22 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
     import torch
 
     k, bk = gemm.k, gemm.bk
-    row_bytes = k // 64 * 512
+    atom_k = 128 if gemm.mx else 64
+    row_bytes = k // atom_k * 512
 
-    def operand(x, rows_per_box):
+    def operand(x, rows_per_box, weight=False):
         cols = x.shape[-1]
+        if gemm.mx:
+            # Packed weights use logical element coordinates and a packed
+            # byte stride. The TMA places each group of 16 in 16 bytes.
+            return _encode(
+                x.data_ptr(),
+                [k, x.numel() // cols],
+                [cols],
+                [bk, rows_per_box],
+                True,
+                unpack_fp4=weight,
+            )
         return _encode(
             x.data_ptr(),
             [cols, x.numel() // cols],
@@ -111,14 +131,14 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
         tiles = x.numel() // row_bytes
         return _encode(
             x.data_ptr(),
-            [256, 2, k // 64, tiles, 1],
+            [256, 2, k // atom_k, tiles, 1],
             [256, 512, row_bytes, tiles * row_bytes],
-            [128, 1, bk // 64, 1, 1] if compact else [256, 2, bk // 64, 1, 1],
+            [128, 1, bk // atom_k, 1, 1] if compact else [256, 2, bk // atom_k, 1, 1],
             False,
         )
 
     descs = [
-        operand(w_q, 128),
+        operand(w_q, 128, weight=True),
         operand(a_q, 16) if a_q is not None else [0] * 16,
         scales(w_sf),
         scales(a_sf, gemm.compact_sf) if a_sf is not None else [0] * 16,
@@ -144,6 +164,8 @@ class DirectGemm:
         zero_output: gate/up also clears each output row for fused down.
     """
 
+    mx = False
+
     def __init__(
         self,
         n,
@@ -165,7 +187,12 @@ class DirectGemm:
         compact_sf=False,
         input_weights_dtype=None,
         zero_output=False,
+        mx=False,
     ):
+        if mx:
+            if x_quant or wsplit or not unit_a_gs or act != unit_out or compact_sf or input_weights_dtype is not None:
+                raise ValueError("MX direct requires ordinary block-scaled operands")
+            self.mx = True
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
         # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
         # of the split rows. The CTAs take the N tiles of the two halves in turn (blockIdx.y 2 j: tile j of the first
@@ -198,7 +225,7 @@ class DirectGemm:
         # Gate/up triggers down after its wait so down can prefetch weights
         # from the caller's ids before its own wait.
         self.trigger_late = trigger_late
-        assert n % 128 == 0 and k % bk == 0 and bk == 256
+        assert n % 128 == 0 and k % bk == 0 and bk == (128 if mx else 256)
         self.n, self.k, self.bk, self.stages, self.act = n, k, bk, stages, act
         # x_quant: quantize the BF16 input row into every K stage in shared memory (K <= 768; all
         # stages hold the whole row, so stages = K / bk) instead of loading prequantized FP4.
@@ -214,9 +241,10 @@ class DirectGemm:
         assert stages > 1 and stages <= self.kt
         # row layout: thread t holds columns 4t..4t+3 and 512+4t..512+4t+3
         self.x_half = 512
-        self.w_bytes = 128 * bk // 2
-        self.a_bytes = 16 * bk // 2
-        self.sf_bytes = bk // 64 * 512
+        w_tx = 128 * bk // 2
+        self.w_bytes = 2 * w_tx if mx else w_tx
+        self.a_bytes = 16 * bk if mx else 16 * bk // 2
+        self.sf_bytes = bk // (128 if mx else 64) * 512
         # compact_sf (two-stage down): only accumulator column 0 is used, i.e. the first four bytes of each 512-byte
         # scale tile. The box takes the first 128 bytes of each of a stage's four tiles into the first 512 bytes of a
         # 1 KiB slot; each tcgen05.cp still reads 512 bytes (through byte 895), whose later rows feed unused columns.
@@ -232,7 +260,7 @@ class DirectGemm:
             assert act and not x_quant and trigger_late and k <= 8192
         assert not zero_output or self.inline_input
         self.stage_bytes = (
-            self.w_bytes
+            w_tx
             + self.sf_bytes
             + (0 if x_quant or self.inline_input else a_transfer)
         )
@@ -320,16 +348,18 @@ class DirectGemm:
         included) and load W / W_SF before the PDL wait; "a": A / A_SF after it; "all": both (refills). A is skipped
         when read directly (inline_input) or quantized in shared memory (x_quant)."""
         bar = ready + slot
+        pack = 1 if self.mx else 2
+        atom_k = 128 if self.mx else 64
         with cute.arch.elect_one():
             if cutlass.const_expr(part != "a"):
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
                 prims.cp_async_bulk_tensor_shared_cta_global(
-                    st.sW.data_ptr() + slot * self.w_bytes, desc, [kk // 2, w_row], bar
+                    st.sW.data_ptr() + slot * self.w_bytes, desc, [kk // pack, w_row], bar
                 )
                 prims.cp_async_bulk_tensor_shared_cta_global(
                     st.sWSF.data_ptr() + slot * self.sf_bytes,
                     desc + 256,
-                    [0, 0, kk // 64, w_row // 128, 0],
+                    [0, 0, kk // atom_k, w_row // 128, 0],
                     bar,
                 )
             if cutlass.const_expr(
@@ -338,13 +368,13 @@ class DirectGemm:
                 prims.cp_async_bulk_tensor_shared_cta_global(
                     st.sA.data_ptr() + slot * self.a_bytes,
                     desc + 128,
-                    [kk // 2, row],
+                    [kk // pack, row],
                     bar,
                 )
                 prims.cp_async_bulk_tensor_shared_cta_global(
                     st.sASF.data_ptr() + slot * self.a_sf_bytes,
                     desc + 384,
-                    [0, 0, kk // 64, row, 0],
+                    [0, 0, kk // atom_k, row, 0],
                     bar,
                 )
 
@@ -471,8 +501,8 @@ class DirectGemm:
         sASF = st.sASF.data_ptr().toint()
         wsf_col = tmem_base + 16
         asf_col = tmem_base + 32
-        idesc = mma_idesc(128, 16)
-        KC = BK // 64
+        idesc = mma_idesc(128, 16, mx_formats() if self.mx else 0x480)
+        KC = BK // (128 if self.mx else 64)
         if warp == 0:
             for ki in cutlass.range(KT, unroll=1):
                 slot = ki % S
@@ -503,17 +533,29 @@ class DirectGemm:
                             else (8 * kc if self.compact_sf else offs[kc])
                         )
                         tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + off)
-                    for kb in cutlass.range_constexpr(KC):
-                        accumulate = (ki > 0) if kb == 0 else True
-                        tcgen05_mma_nvf4(
-                            tmem_base,
-                            w_desc + 2 * kb,
-                            a_desc + 2 * kb,
-                            idesc,
-                            wsf_col + 4 * kb,
-                            asf_col + 4 * kb,
-                            accumulate,
-                        )
+                    if cutlass.const_expr(self.mx):
+                        for j in cutlass.range_constexpr(4):
+                            tcgen05_mma_mx(
+                                tmem_base,
+                                w_desc + 2 * j,
+                                a_desc + 2 * j,
+                                idesc | (j << 29) | (j << 4),
+                                wsf_col,
+                                asf_col,
+                                (ki > 0) if j == 0 else True,
+                            )
+                    else:
+                        for kb in cutlass.range_constexpr(KC):
+                            accumulate = (ki > 0) if kb == 0 else True
+                            tcgen05_mma_nvf4(
+                                tmem_base,
+                                w_desc + 2 * kb,
+                                a_desc + 2 * kb,
+                                idesc,
+                                wsf_col + 4 * kb,
+                                asf_col + 4 * kb,
+                                accumulate,
+                            )
                     tcgen05.commit(mma_done + slot)
             # The epilogue warps can start waiting before the first stage. Waiting
             # on a recycled slot could observe an earlier pass of the ring.
@@ -524,7 +566,9 @@ class DirectGemm:
 
         lane = tidx % 32
         acc = tmem_load(tmem_base, 1, 1, 1, tidx)
-        v = (acc[0] + Float32(0.0)) * (a_scale * w_gs[expert])
+        v = acc[0] + Float32(0.0)
+        if cutlass.const_expr(not self.mx):
+            v = v * (a_scale * w_gs[expert])
         out_base = out.iterator.toint()
         if cutlass.const_expr(self.act):
             # 128 values in TMEM-lane order through shared memory (rows interleaved per 8: row t is output
@@ -551,7 +595,33 @@ class DirectGemm:
             else:
                 o = self.activation.apply(gu[0], gu[1])
             half = self.n // 2
-            if cutlass.const_expr(self.unit_out):
+            if cutlass.const_expr(self.mx):
+                # Each of the first two warps owns a complete output block.
+                # Adjacent CTAs share an atom and write disjoint scale bytes.
+                if warp < 2:
+                    y = o.to(cutlass.BFloat16).to(Float32)
+                    peak = cute.arch.warp_redux_sync(cute.math.absf(y), "fmax")
+                    code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
+                    val = y * ue8m0_to_inv_scale_fast(code)
+                    other = cute.arch.shuffle_sync_bfly(val, offset=1)
+                    pair = cvt_e4m3x2(val, other)[0]
+                    word = pair | (cute.arch.shuffle_sync_bfly(pair, offset=2) << 16)
+                    if lane % 4 == 0:
+                        st_global(
+                            out_base + Int64(route) * half + nb * 64 + warp * 32 + lane,
+                            word,
+                            Uint32,
+                            4,
+                        )
+                    if lane == 0:
+                        off = (Int64(route) * (half // 128) + nb // 2) * 512
+                        st_global(
+                            x.iterator.toint() + off + nb % 2 * 2 + warp,
+                            code,
+                            cutlass.Uint8,
+                            1,
+                        )
+            elif cutlass.const_expr(self.unit_out):
                 # warps 0 / 1: outputs nb * 64 + 32 warp + lane, two 16-value blocks per warp
                 if warp < 2:
                     word, sfw = fp4_unit_word(o, lane)
