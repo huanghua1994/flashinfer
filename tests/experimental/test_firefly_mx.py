@@ -539,9 +539,65 @@ def test_mx_paired_projections(e, h, inter, fused):
         assert (actual != 255).sum() == m * (inter // 32)
 
 
+def test_mx_nvfp4_direct_replay():
+    """Capture both formats back to back with the same shape and routing."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config, FireflyNvfp4Config
+
+    e, h, inter = 8, 1024, 512
+    gen = torch.Generator(device="cuda").manual_seed(47)
+    w1, w2 = [
+        (torch.randn(e, n, k, device="cuda", generator=gen) * 0.02).bfloat16()
+        for n, k in ((2 * inter, h), (h, inter))
+    ]
+    layers = []
+    for mx, config in ((True, FireflyMxfp8Mxfp4Config), (False, FireflyNvfp4Config)):
+        layer = CuteMoE(
+            e, 1, h, inter, max_tokens=4, enable_pdl=True, mx=mx, per_token_scale=False
+        )
+        view = config.prepare_weights(
+            w1, w2, num_local_experts=e, hidden_size=h, intermediate_size=inter
+        )
+        layers.append((layer, view))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    captures = []
+    with torch.cuda.stream(stream):
+        for m in (3, 4):
+            ids = torch.arange(m, device="cuda", dtype=torch.int32)[:, None]
+            route = dict(topk_ids=ids, topk_weights=torch.ones(m, 1, device="cuda"))
+            x = torch.randn(m, h, device="cuda", generator=gen).bfloat16()
+            inputs = (
+                FireflyMxfp8Mxfp4Config.prepare_activations(x),
+                (
+                    torch.full((m, h // 2), 0x22, device="cuda", dtype=torch.uint8),
+                    torch.ones((m, h // 16), device="cuda").to(torch.float8_e4m3fn),
+                ),
+            )
+            calls = []
+            for (layer, view), (q, sf) in zip(layers, inputs, strict=True):
+                assert layer._geometry(m)["s"].direct
+                args = (q, sf, None, view)
+                layer(*args, **route)
+                calls.append((layer, args))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                ys = [op(*args, **route) for op, args in calls]
+            captures.append((graph, route, calls, ys))
+        for graph, route, calls, ys in reversed(captures):
+            route["topk_ids"].add_(1)
+            graph.replay()
+            for (op, args), y in zip(calls, ys, strict=True):
+                assert torch.equal(y, op(*args, **route))
+    torch.cuda.current_stream().wait_stream(stream)
+
+
 @pytest.mark.parametrize(
     "e,h,inter,fused",
     [
+        (96, 4096, 2048, False),
+        (96, 4096, 2048, True),
         (48, 4096, 2304, True),
         (48, 4096, 2304, False),
         # Both short projections copy their weight descriptors during PDL.
@@ -559,12 +615,16 @@ def test_mx_projection_replay(e, h, inter, fused):
     from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
 
     backend = FireflyMxfp8Mxfp4Config()
+    batches = [(e * 24, 32), (e * 30, 64), (8192, 128)]
+    if e == 96:
+        # The same buffers serve one row block and then two per CTA pair.
+        batches.append((16384, 128))
     layer = CuteMoE(
         e,
         1,
         h,
         inter,
-        max_tokens=8192,
+        max_tokens=batches[-1][0],
         enable_pdl=True,
         use_fused_finalize=fused,
         per_token_scale=False,
@@ -589,13 +649,17 @@ def test_mx_projection_replay(e, h, inter, fused):
     stream.wait_stream(torch.cuda.current_stream())
     captures = []
     with torch.cuda.stream(stream):
-        for m, bm in ((e * 24, 32), (e * 30, 64), (8192, 128)):
+        for m, bm in batches:
             geometry = layer._geometry(m)
             assert geometry["bm"] == bm
             assert geometry["gather_input"] == (bm == 128 and inter <= 2048)
             if bm == 128 and h >= 5120:
                 assert geometry["wm_gu"] and geometry["wm_dn"]
-            if bm == 128 and h == 4096:
+            if bm == 128 and e == 96 and m == 8192:
+                assert geometry["wm_gu"] and geometry["wm_dn"]
+                assert not geometry["mx_wide"] and geometry["pad"] == 128
+                assert geometry["check_density"]
+            elif bm == 128 and h == 4096:
                 assert geometry["two"] and geometry["mx_wide"]
                 assert geometry["wm_dn"] and not geometry["dpair"]
             if bm == 128 and inter == 512:
@@ -620,6 +684,10 @@ def test_mx_projection_replay(e, h, inter, fused):
         for value in (1.0, 1.5):
             for graph, x, q, sf, route, y, shift in reversed(captures):
                 ids = route["topk_ids"]
+                if e == 96 and ids.shape[0] == 8192 and value == 1.5:
+                    # Move from partially filled rows to full tiles in the
+                    # same capture. Both launches must agree on the owner.
+                    ids.remainder_(16)
                 ids.bitwise_xor_(1)
                 x[:, 32] = value
                 new_q, new_sf = backend.prepare_activations(x)
@@ -803,3 +871,142 @@ def test_mx_relu_paired_tail(fused):
             assert torch.equal(values[order], expected.view(torch.uint8))
             assert torch.equal(actual[order // g["bm"], order % g["bm"]], scale)
             assert (actual != 255).sum() == size * (inter // 32)
+
+
+@pytest.mark.parametrize(
+    "h,inter,fused",
+    [
+        (8704, 512, False),  # One partial round of scale groups.
+        (4096, 2304, True),
+        (4096, 2304, False),
+        (4352, 512, False),  # No full vector at the end of a scale row.
+    ],
+)
+def test_mx_routed_input_scales(h, inter, fused):
+    """Replay with new scales and routes, including skipped and padded rows."""
+    from flashinfer.experimental.firefly.scatter import BlockScales
+
+    m = (4 << 20) // (4 * (h // 32)) + 1
+    ops = _check_routed_scales(8, m, h, inter, fused, pdl=True, paired=False)
+    assert sum(isinstance(op, BlockScales) for op in ops) == int(h % 512 == 0)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("local", [64, 128])
+def test_mx_density_replay(fused, local):
+    """Only a full expert set can compare route slots with padded rows."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        128, 2304, 4096, 2048, fused, pdl=True, paired=False, local=local
+    )
+    gu = [op for op in ops if isinstance(op, GroupedGemm) and op.act]
+    expected = [(True, 4), (False, 4)] if local == 128 else [(True, 0)]
+    assert [(op.token_major, op.density_topk) for op in gu] == expected
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize("gated", [False, True])
+def test_mx_paired_gather(fused, pdl, gated):
+    """Replay paired gathers across both halves of a 64-row tile."""
+    e, h, inter = (256, 4096, 1152) if gated else (448, 2048, 4096)
+    _check_routed_scales(e, 8 * e + 1, h, inter, fused, pdl, paired=True, gated=gated)
+
+
+def _check_routed_scales(e, m, h, inter, fused, pdl, paired, gated=True, local=None):
+    from flashinfer.experimental.firefly import moe
+    from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
+
+    topk = 4
+    act = SwiGLU() if gated else ReLU2()
+    layer = moe.CuteMoE(
+        e,
+        topk,
+        h,
+        inter,
+        max_tokens=m,
+        activation=act,
+        enable_pdl=pdl,
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+        local_num_experts=local,
+    )
+    e = layer.E
+    g = layer._geometry(m)
+    if paired:
+        assert g["bm"] == 64 and g["wm_gu"] and g["gather_input"]
+        assert g["wm_dn"] == (not gated)
+        assert layer._sizes(m)["q"] == 4 * g["rows"]
+    else:
+        assert g["long"] and g["gather_input"] == (inter <= 2048)
+    # All experts return the same product. Replicate the packed
+    # weights to avoid quantizing duplicate experts.
+    w1 = torch.zeros(1, (1 + gated) * inter, h, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.zeros(1, h, inter, device="cuda", dtype=torch.bfloat16)
+    w1[:, :inter, 0] = 1
+    if gated:
+        w1[:, inter:, 32] = 32
+    w2[:, :, 0] = 1
+    weights = FireflyMxfp8Mxfp4Config.prepare_weights(
+        w1,
+        w2,
+        num_local_experts=1,
+        hidden_size=h,
+        intermediate_size=inter,
+        activation=act,
+    )
+    for key in ("w1", "w1_sf", "w2", "w2_sf"):
+        v = weights[key]
+        weights[key] = v.repeat(e, *([1] * (v.ndim - 1)))
+    q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
+    sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
+    row = torch.arange(m, device="cuda")[:, None]
+    slot = torch.arange(topk, device="cuda")
+    ids = ((row + slot) % e).int()
+    route = dict(topk_ids=ids, topk_weights=torch.ones(m, topk, device="cuda"))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(q, sf, None, weights, **route)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(q, sf, None, weights, **route)
+        counts = torch.tensor([31, 32, 33, 63, 64, 65], device="cuda")
+        tails = torch.arange(len(counts), device="cuda").repeat_interleave(counts)
+        for shift in (0, 1, 2, 3):
+            ids.copy_((row * shift + slot) % e)
+            ids[:, -1] = e
+            if shift >= 2:
+                ids.fill_(e)
+                if shift == 2:
+                    ids[: len(tails), 0] = tails
+            col = torch.arange(h // 32, device="cuda")
+            sf.copy_(124 + (row + col + shift) % 7)
+            sf[:, 1] = 127
+            q.fill_(-1 if shift == 1 else 1)
+            q[:, 32] = 1
+            # The index buffer can contain stale values in padding.
+            layer.ws.bufs["q" if g["gather_input"] else "q2"].fill_(0x7F)
+            layer.ws.bufs["sf"].fill_(255)
+            graph.replay()
+            valid = ids < e
+            value = torch.exp2(sf[:, :1].float() - 127) * q[:, :1].float()
+            expected = 32 * value if gated else value.relu().square()
+            expected *= valid.sum(dim=1, keepdim=True)
+            assert torch.equal(out, expected.bfloat16().expand_as(out))
+            inv = layer.ws.view("inverse", (m, topk), torch.int32)
+            assert (inv[~valid] == -1).all()
+            routed = inv[valid].long()
+            tokens = row.expand_as(ids)[valid]
+            if g["gather_input"]:
+                indices = layer.ws.view("q", (g["rows"],), torch.int32)
+                assert torch.equal(indices[routed], tokens.int())
+            raw = layer.ws.view("sf", (g["tiles"], 128, h // 32))
+            scales = _unswizzle(raw)[:, : g["bm"]].flatten(0, 1)
+            assert torch.equal(scales[routed], sf[tokens])
+    torch.cuda.current_stream().wait_stream(stream)
+    plan = layer.plan(m)
+    ops = {id(compiled): op for op, compiled in moe._COMPILED.values()}
+    return [ops[id(compiled)] for compiled, _ in plan.launches]

@@ -3,8 +3,9 @@
 With ``mx=True, per_token_scale=False``, the input is linear MXFP8 and both
 projections use MXFP4 weights. FC1 requantizes to MXFP8. Small batches can
 use the direct path when both projections fit one wave. The grouped path
-gathers small tiles directly. Long batches can also gather the input by
-token, with block scales staged for TMA. MX uses ordinary weights throughout.
+gathers small tiles directly. Paired 64-row tiles and long batches can
+gather FP8 by token with block scales staged for TMA. MX uses ordinary
+weights throughout.
 
 In NVFP4 mode the input arrives quantized (FlashInfer's per-token NVFP4 activation format: packed E2M1 [M, H / 2], linear E4M3
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
@@ -125,6 +126,7 @@ from .schedule import (
     rotate_w256,
     direct_mx_stages,
     mx_gather_32,
+    mx_gather_pairs,
     mx_long_pdl,
     mx_promote_weights,
     mx_relu_pairs,
@@ -457,7 +459,8 @@ class _Workspace:
 
 class Plan:
     """The kernels of one batch size and routing weights' type (``CuteMoE.plan``). ``sched``: the schedule (tiles and
-    stages as launched); ``mid_unit``: the intermediate quantized with block scales only (else per token, the direct path at
+    stages of the last launch of each projection, including the weight-major alternative when both are queued);
+    ``mid_unit``: the intermediate quantized with block scales only (else per token, the direct path at
     512 <= I <= 768); ``fused_finalize``."""
 
     def __init__(self, m, fused):
@@ -827,11 +830,24 @@ class CuteMoE:
         )
         # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
         # Non-gated projections with a partial N tile use a single CTA on NVFP4.
-        wm_gu = wm_dn = False
+        wm_gu = wm_dn = check_density = False
         if self.mx and long:
-            wm_gu, wm_dn = mx_weight_pairs(
-                H, self.I, self.gated, self.fused_finalize, self.cta_smem
+            wm_gu, wm_dn, check_density = mx_weight_pairs(
+                H,
+                self.I,
+                self.gated,
+                self.fused_finalize,
+                self.cta_smem,
+                m * T,
+                self.E_total,
             )
+            # The device compares global route slots with local padded
+            # rows. Only use that density estimate on a full expert set.
+            if check_density and self.E_total != E:
+                wm_gu = check_density = False
+        elif self.mx and bm == 64:
+            wm_gu = mx_gather_pairs(H, N1, E, self.sms, self.cta_smem, self.gated)
+            wm_dn = wm_gu and not self.gated
         two = (
             long
             and not wm_gu
@@ -864,7 +880,7 @@ class CuteMoE:
         # Either orientation of the first pair can supply both row
         # blocks to the wide down projection. A narrow fused store
         # cannot consume the empty half of a token-major pair.
-        mx_wide = wm_dn and (wm_gu or two) and mx_wide_rows(m, T, self.E_total)
+        mx_wide = long and wm_dn and (wm_gu or two) and mx_wide_rows(m, T, self.E_total)
         if two and not mx_wide and (self.gated or self.fused_finalize):
             wm_dn = False
         dpair = (
@@ -890,9 +906,11 @@ class CuteMoE:
         g.update(
             bm=bm,
             long=long,
-            # Each column tile gathers the same input rows. Beyond
-            # sixteen passes, stage FP8 once and use contiguous TMA.
-            gather_input=long and (not self.mx or cdiv(N1, s.gate_up.block_n) <= 16),
+            # Short weight pairs gather 32 rows per CTA. On long tiles
+            # stage FP8 once beyond sixteen passes over the input.
+            gather_input=(not self.mx or cdiv(N1, s.gate_up.block_n) <= 16)
+            if long
+            else wm_gu,
             two=two,
             w256=w256,
             tbl=tbl,
@@ -906,6 +924,7 @@ class CuteMoE:
             ptab=dpair or tbl or (down_w256 and pad == bm),
             wm_dn=wm_dn,
             wm_gu=wm_gu,
+            check_density=check_density,
             mx_wide=mx_wide,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -1285,6 +1304,13 @@ class CuteMoE:
         gu, dn = self._gate_up_spec(b, c), self._down_spec(b, c)
         v = self._grouped_views(pl, b, c)
         self._queue_routing(pl, b, c, v)
+        if b.g["check_density"]:
+            # Both orientations consume the same 128-row table. Queue
+            # complementary launches so graph replay can change routing
+            # without a host readback or a second scatter.
+            dense = b._replace(g=dict(b.g, wm_gu=False))
+            alt = self._gate_up_spec(dense, c)
+            self._queue_gate_up(pl, b, c, v, alt)
         self._queue_gate_up(pl, b, c, v, gu)
         self._queue_down(pl, b, c, v, dn)
 
@@ -1318,6 +1344,10 @@ class CuteMoE:
             else 0
         )
         if self.mx:
+            if g["wm_gu"]:
+                gu_claim = 0  # The two CTAs must visit the same tiles.
+            if g["wm_dn"]:
+                dn_claim = 0
             # The gather warps bring each token's exponent bytes with the data.
             ns = bm <= 32
             return _Choices(
@@ -1409,7 +1439,7 @@ class CuteMoE:
             tbase=ws.view("tbase", (tiles,), i32) if c.place else dummy,
             pairs=ws.view("pairs", (tiles + 1,), i32) if g["ptab"] else dummy,
             ecount=ws.view("ecount", (E,), i32) if c.ranked else dummy,
-            # The long gather path keeps one Int32 token per padded
+            # The gather path keeps one Int32 token per padded
             # row. MX still stages its scales in the packed TMA layout.
             q=dummy
             if self.mx and c.ns
@@ -1489,6 +1519,20 @@ class CuteMoE:
         if long and not atomic_offsets(m, long):
             op = ScanCounts(E)
             self._add(pl, op, [_ptr(v.partial, I32), I32(g["chunks"])], stream)
+        # Each four-byte packed scale store touches its own 32-byte
+        # sector. A coalesced pass pays for its launch at about 4 MiB
+        # of local scales and needs full 16-byte groups in every row.
+        block_scales = g["w256"] or (
+            self.mx
+            and long
+            and H % (16 * self.sf_vec) == 0
+            and m * T * E * (H // self.sf_vec) >= (4 << 20) * self.E_total
+        )
+        # The intermediate is unused until FC1. Borrow its prefix for
+        # row indices when neither gather nor fused output keeps them.
+        rtok = v.rtok
+        if block_scales and not fused and not g["gather_input"]:
+            rtok = v.q2
         # scatter of the input rows
         if long:  # per chunk (ScatterChunks); max(chunk, E) threads per CTA
             ch = ROUTE_TOKENS * T  # a routing CTA's routes (128 at topk 8)
@@ -1510,8 +1554,8 @@ class CuteMoE:
                 row_scales=self.row_scales,
                 pairs=g["ptab"],
                 mx_gather=self.mx and g["gather_input"],
+                block_scales=block_scales,
                 totals_first=atomic_offsets(m, long),
-                block_scales=g["w256"],
                 mx=self.mx,
             )
         else:
@@ -1527,6 +1571,7 @@ class CuteMoE:
                 fused=fused,
                 early=c.place == 2,
                 mx=self.mx,
+                mx_gather=g["gather_input"],
                 base=base,
                 row_scales=self.row_scales,
             )
@@ -1550,7 +1595,7 @@ class CuteMoE:
                     _ptr(v.limits, I32),
                     _ptr(v.count, I32),
                     _arg("wts", F32, 4),
-                    _ptr(v.rtok, I32, 4),
+                    _ptr(rtok, I32, 4),
                     _ptr(v.rwt, F32, 4),
                     _arg("out", BF16),
                 ]
@@ -1560,14 +1605,13 @@ class CuteMoE:
                 + [I32(m)],
                 stream,
             )
-        if long and g["w256"]:
-            # the activation block scales by row block in the 128x4 layout (one CTA per possible block)
+        if block_scales:
             self._add(
                 pl,
-                BlockScales(H),
+                BlockScales(H, self.sf_vec),
                 [
                     _arg("sf", U8, 16),
-                    _ptr(v.q, I32, 4),
+                    _ptr(v.q if g["gather_input"] else rtok, I32, 4),
                     _ptr(v.count, I32),
                     _ptr(v.sf, U8, 16),
                     I32(m),
@@ -1675,18 +1719,26 @@ class CuteMoE:
             trigger_early=self._long_down_pdl(b),
         )
         if self.mx:
-            gkw.update(mx=True, acc_stages=1 if long else 2)
+            gkw.update(
+                mx=True,
+                acc_stages=1 if long else 2,
+                density_topk=T if g["check_density"] else 0,
+            )
             if g["wm_gu"]:
-                gu = gu._replace(block_n=128)
+                gu = gu._replace(block_n=128, block_k=128)
                 gkw.update(
                     token_major=False,
                     two_cta=True,
+                    launch_pdl=False,
                     acc_stages=1 if g["mx_wide"] else 2,
                     mx_wide=g["mx_wide"],
-                    w_l2_256=False,
-                    evict_weights=False,
+                    # Favor activation reuse for lightly filled gated
+                    # tiles when the projection does not expand the input.
+                    evict_weights=self.gated
+                    and N1 <= H
+                    and (not long or g["check_density"]),
                 )
-            if not long:
+            if not long or g["wm_gu"]:
                 gkw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, N1, H, self.sms
                 )
@@ -1777,8 +1829,11 @@ class CuteMoE:
             if sf_gather == 1
             else None,
             osf=v.sf2,
-            tb=self._tokens_arg(m) if zero_rows else v.tbase if place else None,
-            # w256 over the pair table: the pairs' count, then the table
+            tb=self._tokens_arg(m)
+            if zero_rows or g["check_density"]
+            else v.tbase
+            if place
+            else None,
             count=v.pairs if g["tbl"] else None,
             inv=(_arg("out", I32, 4) if fused else _ptr(v.inverse, I32, 4))
             if ns or zero_rows
@@ -1825,7 +1880,7 @@ class CuteMoE:
             kw = dict(
                 mx=True,
                 mx_wide=g["mx_wide"],
-                launch_pdl=pdl,
+                launch_pdl=pdl and not wm2,
                 unit_a_gs=not fused,
                 fused_out=fused,
                 clear=E if fused and not long else 0,
@@ -1836,7 +1891,7 @@ class CuteMoE:
                 skip_empty=two_rows and not dp and not g["mx_wide"],
                 claim_tiles=c.dn_claim,
                 evict_weights=not dp and not wm2 and weight_evict("DN", m),
-                l2_tiles=down_l2_tiles(m, H, k2) if not long else 0,
+                l2_tiles=down_l2_tiles(m, H, k2) if not (long or wm2) else 0,
                 acc_stages=acc,
             )
             if not long:

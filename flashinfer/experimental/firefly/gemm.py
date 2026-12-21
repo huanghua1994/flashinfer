@@ -686,6 +686,8 @@ class GroupedGemm:
             does, one row block per warpgroup (``_epilogue_w256_down``).
         mx_wide: Pair two consecutive 128-row blocks of the same expert. Both projections share the
             256-row padding and split a single 256-column accumulator between two warpgroups.
+        density_topk: For complementary MX gate/up launches, compare the route count
+            (tokens at tb_ptr times top-k) with the padded row count from ScatterChunks.
         skip_empty: Weight-major without PDL or claiming (the down GEMM after a two_cta gate/up): every role skips the
             row blocks at or past their expert's routes (the empty half of a 256-row padding), in the same sequence.
         fused_out: The down GEMM's fused finalize (``CuteMoE(use_fused_finalize=True)``): the epilogue adds
@@ -724,6 +726,7 @@ class GroupedGemm:
 
     # Defaults live on the class so existing launch configurations keep their keys.
     mx = False
+    density_topk = 0
     row_blocks = 1
     x_boxes = 1
     sf_vec = SF_VEC
@@ -774,7 +777,20 @@ class GroupedGemm:
         w256=False,
         mx=False,
         mx_wide=False,
+        density_topk=0,
     ):
+        if density_topk:
+            if not (
+                mx
+                and act
+                and bm == 128
+                and not mx_wide
+                and not launch_pdl
+                and not trigger_early
+                and token_major != two_cta
+            ):
+                raise ValueError("Density selection requires serial MX gate/up tiles")
+            self.density_topk = density_topk
         if mx_wide:
             if not (
                 mx
@@ -990,7 +1006,7 @@ class GroupedGemm:
                 and not claim_tiles
                 and x_sf_gather == (3 if self.w256 else 0)
                 and bn == 128
-                and bm == 128
+                and (bm == 128 or (mx and bm == 64 and act == x_gather and not mx_wide))
                 and n % 256 == 0
             )
         ), "two_cta needs whole pairs without PDL or tile claims"
@@ -1219,7 +1235,7 @@ class GroupedGemm:
         # TMEM: accumulator, then weight scales, then activation scales.
         self.acc_cols = bn if self.token_major else bm * self.wslots * self.row_blocks
         # Weight-major epilogue: tcgen05.ld.32x32b.x{bm} below 64 tokens, else x64 chunks.
-        self.ld_rep = min(bm, 64)
+        self.ld_rep = min(self.cta_bm, 64)
         self.wsf_cols = bn // 128 * 4 * sf_atoms * self.wslots
         self.asf_cols = 4 * sf_atoms * self.row_blocks
         used = self.acc_cols * self.acc_stages + self.wsf_cols + self.asf_cols
@@ -1797,6 +1813,22 @@ class GroupedGemm:
         tbp: cute.Pointer,
         invp: cute.Pointer,
     ):
+        if cutlass.const_expr(self.density_topk > 0):
+            # Both values are immutable across the two launches. The entire
+            # grid takes the same exit before any side effects or barriers.
+            tokens = cute.arch.load(
+                cute.make_ptr(
+                    Int32, tbp.toint(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                Int32,
+            )
+            sparse = tokens * self.density_topk < (count[0] // 4) * 3
+            if cutlass.const_expr(self.token_major):
+                if sparse:
+                    nvvm.exit()
+            else:
+                if not sparse:
+                    nvvm.exit()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -4935,63 +4967,75 @@ class GroupedGemm:
                         peak = Float32(0)
                         for j in cutlass.range_constexpr(len(y)):
                             peak = cute.arch.fmax(peak, cute.math.absf(y[j]))
-                        for j in cutlass.range_constexpr(3):
-                            peak = cute.arch.fmax(
-                                peak, cute.arch.shuffle_sync_bfly(peak, offset=4 << j)
-                            )
-                        if cutlass.const_expr(self.gated):
-                            if i == 0:
-                                cute.arch.store(
-                                    smem_ptr(
-                                        Float32, scratch + 4 * (warp * 8 + c * 2 + t), 4
-                                    ),
-                                    peak,
-                                )
                         peaks.append(peak)
                         values.append(y)
+                    # The eight i lanes each have both rows. Keep one row
+                    # per lane and send the other to the adjacent i lane.
+                    # Each parity then reduces four partial maxima.
+                    odd = i % 2
+                    peak = Float32(cutlass.select_(odd == 0, peaks[0], peaks[1]))
+                    send = Float32(cutlass.select_(odd == 0, peaks[1], peaks[0]))
+                    peak = cute.arch.fmax(
+                        peak, cute.arch.shuffle_sync_bfly(send, offset=4)
+                    )
+                    for j in cutlass.range_constexpr(2):
+                        peak = cute.arch.fmax(
+                            peak, cute.arch.shuffle_sync_bfly(peak, offset=8 << j)
+                        )
                     if cutlass.const_expr(self.gated):
+                        if i < 2:
+                            cute.arch.store(
+                                smem_ptr(
+                                    Float32, scratch + 4 * (warp * 8 + c * 2 + odd), 4
+                                ),
+                                peak,
+                            )
                         if cutlass.const_expr(self.wm2):
-                            # The other warpgroup may have no rows. Use
-                            # separate, statically named barriers.
+                            # The other warpgroup may have no rows.
                             if part == 0:
                                 bar_sync_cta(2, 128)
                             else:
                                 bar_sync_cta(3, 128)
                         else:
                             bar_sync(0, self.epi_threads)
-                    for t in cutlass.range_constexpr(2):
-                        row = row_start + 8 * r + 2 * c + t
-                        peak = peaks[t]
-                        if cutlass.const_expr(self.gated):
-                            peer = scratch + 4 * ((warp ^ 1) * 8 + c * 2 + t)
-                            peak = cute.arch.fmax(
-                                peak,
-                                cute.arch.load(smem_ptr(Float32, peer, 4), Float32),
-                            )
-                        code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
-                        inv = ue8m0_to_inv_scale_fast(code)
-                        # Eight lanes own strided columns of each 8-byte run.
-                        start = (nb * 4 + warp) * (16 if self.gated else 32)
-                        base = (
-                            out.iterator.toint() + Int64(mb * bm + row) * width + start
+                        peer = scratch + 4 * ((warp ^ 1) * 8 + c * 2 + odd)
+                        peak = cute.arch.fmax(
+                            peak, cute.arch.load(smem_ptr(Float32, peer, 4), Float32)
                         )
-                        for j in cutlass.range_constexpr(2 if self.gated else 4):
-                            v = values[t][j] * inv
-                            pair = cvt_e4m3x2(
-                                v, cute.arch.shuffle_sync_bfly(v, offset=4)
-                            )[0]
-                            word = pair | (
-                                cute.arch.shuffle_sync_bfly(pair, offset=8) << 16
-                            )
-                            if (i % 4 == 0) & (row < lim):
-                                st_global(base + 8 * j + i, word, Uint32, 4)
-                        owner = (warp % 2 == 0) if self.gated else True
-                        if (i == 0) & (row < lim) & owner:
-                            block = start // 32
-                            atom = Int64(mb + row // 128) * (width // 128) + block // 4
-                            offset = atom * 512 + 16 * (row % 32)
-                            offset += 4 * ((row % 128) // 32) + block % 4
-                            st_global(osf.toint() + offset, code, Uint8, 1)
+                    code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
+                    inv = ue8m0_to_inv_scale_fast(code)
+                    other = cute.arch.shuffle_sync_bfly(inv, offset=4)
+                    scales = [
+                        Float32(cutlass.select_(odd == 0, inv, other)),
+                        Float32(cutlass.select_(odd == 0, other, inv)),
+                    ]
+                    row = row_start + 8 * r + 2 * c + odd
+                    start = (nb * 4 + warp) * (16 if self.gated else 32)
+                    base = out.iterator.toint() + Int64(mb * bm + row) * width + start
+                    # Convert both rows together, then transpose four pairs
+                    # into one word per row. Odd lanes see each pair of
+                    # columns reversed after the first butterfly.
+                    mask = Int32(cutlass.select_(odd == 0, 0x6420, 0x5713))
+                    for j in cutlass.range_constexpr(2 if self.gated else 4):
+                        value = mul_f32x2(
+                            values[0][j], values[1][j], scales[0], scales[1]
+                        )
+                        pair = cvt_e4m3x2(value[0], value[1])[0]
+                        quad = pair | (
+                            cute.arch.shuffle_sync_bfly(pair, offset=4) << 16
+                        )
+                        word = cute.arch.prmt(
+                            quad, cute.arch.shuffle_sync_bfly(quad, offset=8), mask
+                        )
+                        if (i % 4 < 2) & (row < lim):
+                            st_global(base + 8 * j + (i // 4) * 4, word, Uint32, 4)
+                    owner = (warp % 2 == 0) if self.gated else True
+                    if (i < 2) & (row < lim) & owner:
+                        block = start // 32
+                        atom = Int64(mb + row // 128) * (width // 128) + block // 4
+                        offset = atom * 512 + 16 * (row % 32)
+                        offset += 4 * ((row % 128) // 32) + block % 4
+                        st_global(osf.toint() + offset, code, Uint8, 1)
             tile = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )

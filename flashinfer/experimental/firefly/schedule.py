@@ -180,6 +180,25 @@ def mx_gather_32(m, topk, experts):
     return 0.5 * math.erfc((32.5 - mean) / (sd * math.sqrt(2))) <= 0.10
 
 
+def mx_gather_pairs(k, n, experts, sms, capacity, gated):
+    """Amortize the paired gather's setup and static tile assignment.
+
+    Each CTA stages 32 activation rows and 128 weight rows per K128
+    step, plus two scale atoms. Count one row block per local expert
+    and require four pipeline turns per SM for each output tile.
+    Gated tiles need three turns to amortize the epilogue exchange.
+    ReLU tiles have no exchange and can pair both projections when
+    the longer down projection covers three turns.
+    """
+    stages = (capacity - 3072) // ((32 + 128) * 128 + 2 * 512)
+    span = stages * 128
+    if experts * k < sms * 4 * span:
+        return False
+    if gated:
+        return k >= 3 * span
+    return n % 256 == 0 and 2 * k >= 3 * span and n >= 3 * span
+
+
 def mx_promote_weights(m, topk, experts, local_experts, n, k, sms):
     """Amortize the per-CTA TMA descriptor copy over the weight stream.
 
@@ -244,21 +263,26 @@ def mx_long_pdl(k, fused, capacity):
     return fused or k <= 2 * stages * 128
 
 
-def mx_weight_pairs(h, i, gated, fused, capacity):
+def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
     """Select weight-major pairs independently for the two MX projections.
 
     Each CTA stages 128 weights and 64 activations per K128 step plus
     two scale atoms. A gated epilogue exchanges maxima between warps.
-    Amortize that exchange over five turns of the pipeline and keep
-    enough output tiles to fill the grid. Atomic down stores need two
+    Allow four pipeline turns if at least one quarter of the first
+    row tile is idle on average. Check the actual padding on device
+    before using this shorter pipeline. Otherwise require five turns. Keep enough
+    output tiles to fill the grid. Atomic down stores need two
     turns, plain stores can amortize the handshake in one turn.
     """
     # Reserve 3 KiB for alignment, routing data and barriers.
     stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
     span = stages * 128
-    gate_up = gated and h >= 5 * span and i >= 2 * span
+    check_density = h < 5 * span
+    gate_up = gated and h >= 4 * span and i >= 2 * span
+    if check_density:
+        gate_up = gate_up and routes <= 3 * (128 // 4) * experts
     down = i >= (2 if fused else 1) * span
-    return gate_up, down
+    return gate_up, down, gate_up and check_density
 
 
 def mx_wide_rows(m, topk, experts):

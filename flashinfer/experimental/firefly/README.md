@@ -25,12 +25,23 @@ Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
 | Routing and output | Both precomputed routing modes, local expert subsets, PDL, the same shape rules and both BF16 finalize modes as NVFP4 |
 | Unsupported | Per-token scales, swizzled input scales, checkpoint views, locality placement, split weights, fused shared experts, in-kernel routing and unfinalized output |
 
-Use `prepare_activations` for CUDA BF16 input. Long batches stage packed
-block scales and keep one 32-bit token index per padded route when FC1
-can gather from the input. For wide projections with many column tiles,
-copying the input once to a contiguous buffer saves repeated gathers.
-That path and the short scatter path use `padded_rows * H` bytes for FP8
-rows. Independent reduction also reserves BF16 routed rows. The workspace
+Use `prepare_activations` for CUDA BF16 input. Paired 64-row gate/up
+tiles gather FP8 from the input. Each CTA loads 32 rows and shares them
+with its partner. Scatter writes the packed scales and one 32-bit token
+index per padded route. It runs without PDL before the paired launch.
+The gated path keeps a single CTA for the down projection. With a
+long enough intermediate dimension, ReLU2 can pair both projections.
+Single-CTA 64-row gate/up tiles use `padded_rows * H` bytes for copied
+FP8 rows.
+
+Long batches use the same packed scales and choose between indices
+and copied rows to limit repeated gathers. When the local scale volume
+is large enough and each scale row contains whole 16-byte groups, a
+separate pass uses the routed token indices to pack scales with
+contiguous stores. For copied input rows it
+uses the fused output indices or temporarily holds the indices in the
+intermediate buffer before FC1. Independent reduction also reserves
+BF16 routed rows. The workspace
 holds each buffer's maximum size over all batches up to
 `tune_max_num_tokens`. Choose that ceiling to fit the intended workload.
 
@@ -43,6 +54,17 @@ padding in the scatter kernel. A token-major first projection with
 this padding also allows a wide weight-major down projection. Both
 tile widths support gathered and staged activations, both finalize
 modes and the same weight view.
+
+On gated batches with enough padding, a weight-major pair can pay for
+its scale exchange even with a shorter K loop. In that range the graph
+queues both the token-major single CTA and the weight-major pair. Both
+read the same token count and padded row count before touching the
+workspace. Only the pair runs if the route count is below three quarters
+of the padded count. Otherwise only the single CTA runs. This lets a
+graph replay change routing without transferring counts to the host.
+With a local subset of experts the padded count covers only that subset.
+In this range the graph queues just the token-major launch to avoid
+comparing a global route count with local padding.
 
 ## NVFP4 activations and weights
 
