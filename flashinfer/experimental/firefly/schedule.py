@@ -163,35 +163,114 @@ def rotate_w256(m, topk, experts):
     return 0
 
 
-def mx_relu_short(m, topk, k, experts, capacity):
-    """Keep 64-row tiles while the 128-row path wastes too many rows.
+def mx_gather_32(m, topk, experts):
+    """Keep the smaller gather tile while few experts need a second load.
 
-    The 256-column projection streams 128 activation rows and 256
-    unpacked weight rows per K128 step. With at least two pipeline
-    turns, the short path tolerates more work on the last tile than
-    the packed FP4 pipeline. The measured crossover moves from 52 to
-    56 average rows per expert after the third turn.
+    The first extra weight tile costs more than the scatter it saves
+    once roughly 10% of experts spill past 32 rows. Use a continuity
+    correction for the binomial tail, as in padded_rows.
     """
-    stages = (capacity - 2048) // ((128 + 256) * 128 + 3 * 512)
-    turns = k // (128 * stages)
-    return turns >= 2 and m * topk < (52 if turns == 2 else 56) * experts
+    p = topk / experts
+    mean = m * p
+    if mean > 32:
+        return False
+    sd = math.sqrt(max(mean * (1 - p), 1e-9))
+    return 0.5 * math.erfc((32.5 - mean) / (sd * math.sqrt(2))) <= 0.10
 
 
-def mx_relu_pairs(m, topk, k, experts, capacity):
+def mx_promote_gate_up(m, topk, experts, local_experts, n, k, sms):
+    """Amortize the per-CTA TMA descriptor copy over the weight stream.
+
+    256-byte promotion starts to pay for a tile of at least 256 KiB
+    and at least 2 MiB of packed weights per SM. Estimate the number
+    of local experts touched by independent, uniform top-k choices.
+    """
+    # Each packed row should span whole promotion units. Otherwise
+    # successive rows alternate between aligned and half-unit starts.
+    if (k // 2) % 256 or 128 * k // 2 < 256 * 1024:
+        return False
+    active = local_experts * (1 - (1 - topk / experts) ** m)
+    return active * n * k / 2 >= sms * (2 * 1024**2)
+
+
+def mx_relu_tiles(m, topk, k, experts, sm_bytes):
+    """Return whether to extend the 64-row path and share an SM on FC1.
+
+    Each K128 stage has 64 activation rows, 128 unpacked weight rows
+    and two scale atoms. A single turn already fits with wider stages.
+    Above four turns the deeper pipeline hides the operand latency.
+    With fewer than two turns the extra weight loads from overflowing
+    64 rows dominate earlier, at about 50 mean rows instead of 56.
+    """
+    stages = (sm_bytes // 2 - 1024) // ((64 + 128) * 128 + 2 * 512)
+    span = stages * 128
+    limit = 50 if k < 2 * span else 56
+    return k > span and m * topk < limit * experts, span < k <= 4 * span
+
+
+def mx_relu_pairs(m, topk, n, k, experts, capacity):
     """A pair shares a 256-column ReLU projection over 256 rows.
 
     The pair saves one weight load for every two row tiles. It also
     rounds expert counts up to 256 and needs a cluster handshake. Keep
-    padding inflation within 10% and require two full pipeline turns
-    to amortize the handshake. Each CTA stages 128 weight rows and
-    128 tokens with one weight scale atom per half of the N tile.
+    padding inflation within 10%. For a projection with less than
+    two pipeline turns, also require three quarters of a pair on
+    average to amortize the handshake. Narrow projections rarely
+    recover the cost of handling empty half-tiles in the down GEMM.
+    Keep their original full-tile, two-turn requirement.
     """
     stage_bytes = 2 * 128 * 128 + 3 * 512
     stages = (capacity - 2048) // stage_bytes
-    if k < 2 * stages * 128:
+    if k < stages * 128:
+        return False
+    if n < 4 * 256 and (n % 256 or k < 2 * stages * 128):
+        return False
+    if k < 2 * stages * 128 and m * topk < 192 * experts:
         return False
     single = padded_rows(m, topk, experts, 128)
     return padded_rows(m, topk, experts, 256) <= 1.10 * single
+
+
+def mx_long_pdl(k, fused, capacity):
+    """Overlap the last projection tiles with the first down weight loads.
+
+    Fused tiles have extra output work. With independent reduction the
+    launch overlap pays off mainly for short down projections, within
+    two turns of the 128-row weight-major pipeline.
+    """
+    stages = (capacity - 2048) // (2 * 128 * 128 + 2 * 512)
+    return fused or k <= 2 * stages * 128
+
+
+def mx_weight_pairs(h, i, gated, fused, capacity):
+    """Select weight-major pairs independently for the two MX projections.
+
+    Each CTA stages 128 weights and 64 activations per K128 step plus
+    two scale atoms. A gated epilogue exchanges maxima between warps.
+    Amortize that exchange over five turns of the pipeline and keep
+    enough output tiles to fill the grid. Atomic down stores need two
+    turns, plain stores can amortize the handshake in one turn.
+    """
+    # Reserve 3 KiB for alignment, routing data and barriers.
+    stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
+    span = stages * 128
+    gate_up = gated and h >= 5 * span and i >= 2 * span
+    down = i >= (2 if fused else 1) * span
+    return gate_up, down
+
+
+def mx_wide_rows(m, topk, experts):
+    """Amortize the wider activation load over two neighboring row tiles.
+
+    The wide tile reads the weights once and stages both scale atoms.
+    Keep it when there is little extra padding and enough idle rows
+    for a single accumulator to hide the writeback.
+    """
+    rows = padded_rows(m, topk, experts, 128)
+    return (
+        m * topk <= 0.88 * rows * experts
+        and padded_rows(m, topk, experts, 256) <= 1.04 * rows
+    )
 
 
 def two_cta_gate_up(m, topk, k, experts):

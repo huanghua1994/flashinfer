@@ -25,12 +25,24 @@ Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
 | Routing and output | Both precomputed routing modes, local expert subsets, PDL, the same shape rules and both BF16 finalize modes as NVFP4 |
 | Unsupported | Per-token scales, swizzled input scales, checkpoint views, locality placement, split weights, fused shared experts, in-kernel routing and unfinalized output |
 
-Use `prepare_activations` for CUDA BF16 input. Long batches stage an
-entire FP8 activation row per padded route in a shared workspace. This
-buffer uses `padded_rows * H` bytes. Independent reduction also reserves
-BF16 routed rows. The workspace holds each buffer's maximum size over
-all batches up to `tune_max_num_tokens`. Choose that ceiling to fit the
-intended workload.
+Use `prepare_activations` for CUDA BF16 input. Long batches stage packed
+block scales and keep one 32-bit token index per padded route when FC1
+can gather from the input. For wide projections with many column tiles,
+copying the input once to a contiguous buffer saves repeated gathers.
+That path and the short scatter path use `padded_rows * H` bytes for FP8
+rows. Independent reduction also reserves BF16 routed rows. The workspace
+holds each buffer's maximum size over all batches up to
+`tune_max_num_tokens`. Choose that ceiling to fit the intended workload.
+
+Long batches can share a block of 128 routed rows across a pair of CTAs.
+The pair splits the live rows evenly after rounding their count up to
+a multiple of 16. Each CTA computes 128 weight rows. When padding is
+low, both projections can reuse the weights across two consecutive
+blocks with one wider accumulator. This uses the existing 256-row
+padding in the scatter kernel. A token-major first projection with
+this padding also allows a wide weight-major down projection. Both
+tile widths support gathered and staged activations, both finalize
+modes and the same weight view.
 
 ## NVFP4 activations and weights
 

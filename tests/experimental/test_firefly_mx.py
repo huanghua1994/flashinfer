@@ -383,11 +383,12 @@ def test_mx_replay_weight_descriptors():
     torch.cuda.current_stream().wait_stream(stream)
 
 
-def test_mx_relu_tile_transitions():
+@pytest.mark.parametrize("h,inter", [(1536, 256), (1024, 640)])
+def test_mx_relu_tile_transitions(h, inter):
     """Exercise partially filled experts, paired projections and a short FC2."""
     import flashinfer.fused_moe as F
 
-    h, inter, experts, topk = 1536, 256, 192, 8
+    experts, topk = 192, 8
     backend = F.FireflyMxfp8Mxfp4Config()
     activation = F.ReLU2()
     gen = torch.Generator(device="cuda").manual_seed(61)
@@ -395,7 +396,7 @@ def test_mx_relu_tile_transitions():
     def rand(*dims):
         return torch.randn(*dims, device="cuda", generator=gen)
 
-    sizes = (1056, 1344, 4609)
+    sizes = (1056, 1248, 1344, 4609)
     layer = F.MoELayer(
         F.MoEConfig(
             routing=F.RoutingConfig(num_experts=experts, top_k=topk),
@@ -437,14 +438,25 @@ def test_mx_relu_tile_transitions():
             assert (out.float() - ref).norm() < 0.0065 * ref.norm()
 
 
-@pytest.mark.parametrize("inter,fused", [(1152, True), (1152, False), (640, False)])
-def test_mx_paired_projections(inter, fused):
+@pytest.mark.parametrize(
+    "e,h,inter,fused",
+    [
+        (2, 4096, 1152, True),
+        (2, 4096, 1152, False),
+        (2, 4096, 640, False),
+        (2, 5120, 2048, True),
+        (2, 5120, 2048, False),
+        (2, 6144, 2304, False),
+        (48, 5120, 2048, False),
+        (48, 6144, 2304, True),
+    ],
+)
+def test_mx_paired_projections(e, h, inter, fused):
     """Single nonzero products make each intermediate block exactly predictable."""
     from flashinfer.experimental.firefly.moe import CuteMoE
     from flashinfer.experimental.firefly.schedule import two_cta_down
     from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
 
-    e, h = 2, 4096
     backend = FireflyMxfp8Mxfp4Config()
     layer = CuteMoE(
         e,
@@ -460,19 +472,28 @@ def test_mx_paired_projections(inter, fused):
     channel = torch.arange(inter, device="cuda")
     factor = torch.exp2(((channel // 32) % 7 - 3).float())
     factor = torch.stack((factor, -factor))
-    w1 = torch.zeros(e, 2 * inter, h, device="cuda", dtype=torch.bfloat16)
-    w2 = torch.zeros(e, h, inter, device="cuda", dtype=torch.bfloat16)
+    w1 = torch.zeros(2, 2 * inter, h, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.zeros(2, h, inter, device="cuda", dtype=torch.bfloat16)
     w1[:, :inter, 32] = factor
     w1[:, inter:, 0] = 1
     w2[:, cols, cols % inter] = 1
     view = backend.prepare_weights(
-        w1, w2, num_local_experts=e, hidden_size=h, intermediate_size=inter
+        w1, w2, num_local_experts=2, hidden_size=h, intermediate_size=inter
     )
+    if e > 2:
+        for key in ("w1", "w1_sf", "w2", "w2_sf"):
+            v = view[key]
+            view[key] = v.repeat(e // 2, *([1] * (v.ndim - 1)))
     for m in (2, 29, 8192) if inter == 1152 and not fused else (8192,):
         g = layer._geometry(m)
         direct = g["s"].direct
-        if m == 8192:
-            assert g["two"]
+        if g.get("wm_gu"):
+            assert g["wm_dn"] and g["mx_wide"] == (e > 2)
+            assert g["pad"] == (256 if g["mx_wide"] else 128)
+            assert g["gather_input"] == (inter == 2048)
+        elif m == 8192:
+            assert h == 4096 and g["two"]
+            assert g["gather_input"]
             if inter == 1152:
                 assert g["dpair"]
             else:
@@ -482,7 +503,11 @@ def test_mx_paired_projections(inter, fused):
         else:
             assert not direct and not g["long"]
         row = torch.arange(m, device="cuda")
-        ids = (row >= (257 if m == 8192 else m // 2)).int()
+        # A 49-row tail leaves the second writeback group idle. Its
+        # complement crosses the boundary between writeback groups.
+        # The wide case also has an entirely empty second block.
+        cut = 305 if g.get("wm_gu") else 257
+        ids = (row >= (cut if m == 8192 else m // 2)).int()
         x = torch.zeros(m, h, device="cuda", dtype=torch.bfloat16)
         x[:, 0] = 32
         x[:, 32] = 1.0 + (row % 8) / 8.0
@@ -512,3 +537,165 @@ def test_mx_paired_projections(inter, fused):
         assert torch.equal(values[order], expected.view(torch.uint8))
         assert torch.equal(actual[order // bm, order % bm], scale)
         assert (actual != 255).sum() == m * (inter // 32)
+
+
+@pytest.mark.parametrize(
+    "e,h,inter,fused",
+    [
+        (48, 4096, 2304, True),
+        (48, 4096, 2304, False),
+        (128, 1536, 512, True),
+        (128, 1536, 512, False),
+        (48, 5120, 2048, True),
+        (48, 6144, 2304, False),
+    ],
+)
+def test_mx_projection_replay(e, h, inter, fused):
+    """Reuse one workspace for gathered and staged rows under PDL."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
+
+    backend = FireflyMxfp8Mxfp4Config()
+    layer = CuteMoE(
+        e,
+        1,
+        h,
+        inter,
+        max_tokens=8192,
+        enable_pdl=True,
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+    )
+    # Alternate experts flip the sign of the up projection. Replicate
+    # the two packed experts to keep the BF16 source allocation small.
+    w1 = torch.zeros(2, 2 * inter, h, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.zeros(2, h, inter, device="cuda", dtype=torch.bfloat16)
+    w1[0, :inter, 32] = 1
+    w1[1, :inter, 32] = -1
+    w1[:, inter:, 0] = 1
+    w2[:, :, 0] = 1
+    view = backend.prepare_weights(
+        w1, w2, num_local_experts=2, hidden_size=h, intermediate_size=inter
+    )
+    for key in ("w1", "w1_sf", "w2", "w2_sf"):
+        v = view[key]
+        view[key] = v.repeat(e // 2 + 1, *([1] * (v.ndim - 1)))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    captures = []
+    with torch.cuda.stream(stream):
+        for m, bm in ((e * 24, 32), (e * 30, 64), (8192, 128)):
+            geometry = layer._geometry(m)
+            assert geometry["bm"] == bm
+            assert geometry["gather_input"] == (bm == 128 and inter <= 2048)
+            if bm == 128 and h >= 5120:
+                assert geometry["wm_gu"] and geometry["wm_dn"]
+            if bm == 128 and h == 4096:
+                assert geometry["two"] and geometry["mx_wide"]
+                assert geometry["wm_dn"] and not geometry["dpair"]
+            if bm == 128 and inter == 512:
+                assert not geometry["two"] and not geometry["dpair"]
+            x = torch.zeros(m, h, device="cuda", dtype=torch.bfloat16)
+            x[:, 0] = 32
+            x[:, 32] = 1
+            q, sf = backend.prepare_activations(x)
+            ids = (torch.arange(m, device="cuda", dtype=torch.int32) % e)[:, None]
+            route = dict(topk_ids=ids, topk_weights=torch.ones(m, 1, device="cuda"))
+            # A one-expert shift changes both addresses and signs.
+            shift = int(bm == 64)
+            weights = {
+                key: value if key == "gated" else value[shift : shift + e]
+                for key, value in view.items()
+            }
+            layer(q, sf, None, weights, **route)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y = layer(q, sf, None, weights, **route)
+            captures.append((graph, x, q, sf, route, y, shift))
+        for value in (1.0, 1.5):
+            for graph, x, q, sf, route, y, shift in reversed(captures):
+                ids = route["topk_ids"]
+                ids.bitwise_xor_(1)
+                x[:, 32] = value
+                new_q, new_sf = backend.prepare_activations(x)
+                q.copy_(new_q)
+                sf.copy_(new_sf)
+                graph.replay()
+                sign = 1 - 2 * ((ids + shift) % 2)
+                expected = (sign * (32 * value)).bfloat16()
+                assert torch.equal(y, expected.expand_as(y))
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_mx_relu_paired_tail(fused):
+    """Check both weight halves and the final 128-column projection."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config, ReLU2
+
+    e, h, inter = 40, 1024, 2432
+    m = e * 240
+    backend = FireflyMxfp8Mxfp4Config()
+    act = ReLU2()
+    layer = CuteMoE(
+        e,
+        1,
+        h,
+        inter,
+        max_tokens=m,
+        activation=act,
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+    )
+    row = torch.arange(m, device="cuda")
+    ids = (row % e).int()
+    ids[: e * 128 : e] = e - 1
+    cols = torch.arange(h, device="cuda")
+    channel = torch.arange(inter, device="cuda")
+    expert = torch.arange(e, device="cuda")
+    factor = torch.exp2(((channel // 32 + expert[:, None]) % 5 - 2).float())
+    w1 = torch.zeros(e, inter, h, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.zeros(e, h, inter, device="cuda", dtype=torch.bfloat16)
+    w1[:, :, 0] = factor
+    w2[:, cols, cols % inter] = 1
+    view = backend.prepare_weights(
+        w1,
+        w2,
+        num_local_experts=e,
+        hidden_size=h,
+        intermediate_size=inter,
+        activation=act,
+    )
+    x = torch.zeros(m, h, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = torch.exp2(((row // e) % 3 - 1).float())
+    q, sf = backend.prepare_activations(x)
+    for size in (e * 40, e * 208, m):
+        g = layer._geometry(size)
+        assert g["two"] == (size >= e * 208)
+        if size == e * 208:
+            assert g["mx_wide"] and g["wm_dn"] and not g["dpair"]
+        if size == m:
+            assert not g["mx_wide"] and g["dpair"] == fused
+        layer.ws.bufs["sf2"].fill_(255)
+        output = layer(
+            q[:size],
+            sf[:size],
+            None,
+            view,
+            topk_ids=ids[:size, None],
+            topk_weights=torch.ones(size, 1, device="cuda"),
+        )
+        mid = (x[:size, :1].float() * factor[ids[:size].long()]).square()
+        assert torch.equal(output, mid[:, cols % inter].bfloat16())
+        if not fused:
+            expected, scale = _quant8(mid)
+            order = layer.ws.view("inverse", (size,), torch.int32).long()
+            values = layer.ws.view("q2", (g["rows"], inter))
+            raw = layer.ws.view("sf2", (g["rows"] // g["bm"], 128, inter // 32))
+            actual = _unswizzle(raw)
+            assert torch.equal(values[order], expected.view(torch.uint8))
+            assert torch.equal(actual[order // g["bm"], order % g["bm"]], scale)
+            assert (actual != 255).sum() == size * (inter // 32)

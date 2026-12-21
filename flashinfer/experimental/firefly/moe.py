@@ -3,8 +3,8 @@
 With ``mx=True, per_token_scale=False``, the input is linear MXFP8 and both
 projections use MXFP4 weights. FC1 requantizes to MXFP8. Small batches can
 use the direct path when both projections fit one wave. The grouped path
-gathers up to 32 rows per tile, otherwise it stages activation rows with
-their scales for TMA. MX uses ordinary weights throughout.
+gathers small tiles directly. Long batches can also gather the input by
+token, with block scales staged for TMA. MX uses ordinary weights throughout.
 
 In NVFP4 mode the input arrives quantized (FlashInfer's per-token NVFP4 activation format: packed E2M1 [M, H / 2], linear E4M3
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
@@ -113,6 +113,7 @@ from .scatter import BlockScales, Scatter, ScatterChunks
 from .schedule import (
     DOWN_MMA_RPE,
     ROUTE_TOKENS,
+    SORT_CHUNK,
     Rules,
     Schedule,
     Tiles,
@@ -124,8 +125,13 @@ from .schedule import (
     gate_up_4th_stage,
     rotate_w256,
     direct_mx_stages,
+    mx_gather_32,
+    mx_long_pdl,
+    mx_promote_gate_up,
     mx_relu_pairs,
-    mx_relu_short,
+    mx_relu_tiles,
+    mx_weight_pairs,
+    mx_wide_rows,
     select_schedule,
     sf_gather_mode,
     two_cta_down,
@@ -683,7 +689,11 @@ class CuteMoE:
         # the tile counters (Rules / DieRules.claim_words; _claims) and the TMA descriptor copies (_tmaps; long_pdl:
         # the PDL down GEMM's copies in a second half)
         self.claim_words = (self.die_rules or self.rules).claim_words(self.sms)
-        self.tmap_bytes = (4 if self.rules.long_pdl(self.H) else 2) * self.sms * 512
+        # Only the token-major down projection copies TMA descriptors.
+        extra = self.rules.long_pdl(self.H) or (
+            mx and self.fused_finalize and max_tokens * topk >= SORT_CHUNK
+        )
+        self.tmap_bytes = (4 if extra else 2) * self.sms * 512
         key = (
             num_experts,
             self.E,
@@ -786,17 +796,21 @@ class CuteMoE:
             long = not s.launch_pdl
             bm = s.block_m
             if (
-                long
-                and not self.gated
-                and mx_relu_short(m, T, H, self.E_total, self.cta_smem)
+                not long
+                and self.gated
+                and bm == 64
+                and mx_gather_32(m, T, self.E_total)
             ):
-                long, bm = False, 64
-            # K128 is one unpacked weight box. More short stages can
-            # overlap the MMA with the next box for gated FC1. The
-            # shorter ReLU projection benefits from amortizing stage
-            # setup across two boxes in the short-batch schedule.
+                bm = 32
+            overlap = False
+            if not self.gated:
+                short, overlap = mx_relu_tiles(m, T, H, self.E_total, self.sm_bytes)
+                if long and short:
+                    long, bm = False, 64
+            # K128 is one unpacked weight box. Stage two at once for
+            # short ReLU tiles unless a second FC1 CTA can hide latency.
             bk = 128 if long or self.gated else 256
-            gu = Tiles(256 if long else 128, bk, 2)
+            gu = Tiles(256 if long else 128, 128 if bm == 64 and overlap else bk, 2)
             down = Tiles(128, bk if self.I % bk == 0 else 128, 2)
             s = Schedule(False, bm, gu, down, False, not long)
         g = dict(s=s, routes=m * T)
@@ -814,14 +828,19 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # Long batches: the gate/up as CTA pairs, except for a non-gated tail (GroupedGemm n_tail is 1-CTA only).
-        # Rules.w256 selects weight-major variable-N pairs for either GEMM. For the gated gate/up they can also
-        # extend the pair range and take their activation block scales from BlockScales.
+        # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
+        # Non-gated projections with a partial N tile use a single CTA on NVFP4.
+        wm_gu = wm_dn = False
+        if self.mx and long:
+            wm_gu, wm_dn = mx_weight_pairs(
+                H, self.I, self.gated, self.fused_finalize, self.cta_smem
+            )
         two = (
             long
-            and (self.gated or self.I % 256 == 0)
+            and not wm_gu
+            and (self.mx or self.gated or self.I % 256 == 0)
             and (
-                mx_relu_pairs(m, T, H, self.E_total, self.cta_smem)
+                mx_relu_pairs(m, T, N1, H, self.E_total, self.cta_smem)
                 if self.mx and not self.gated
                 else rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
             )
@@ -845,9 +864,15 @@ class CuteMoE:
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
+        # Either orientation of the first pair can supply both row
+        # blocks to the wide down projection. A narrow fused store
+        # cannot consume the empty half of a token-major pair.
+        mx_wide = wm_dn and (wm_gu or two) and mx_wide_rows(m, T, self.E_total)
+        if two and not mx_wide and (self.gated or self.fused_finalize):
+            wm_dn = False
         dpair = (
             long
-            and not down_w256
+            and not down_w256 and not wm_dn
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
             and not (die_w2 and not dr.long_down(H, two))
         )
@@ -856,13 +881,16 @@ class CuteMoE:
         # itself keeps its plan (rows padded to 256 make it skip their empty halves in a static order); where the down
         # runs over the table, or is the w256 down (which takes the 256-row pairs as they are), the rows padded to 256
         # cost it nothing and the gate/up enumerates its pairs directly
-        tbl = w256 and not dpair and not down_w256 and rules.gate_up_pair_table()
-        pad = 2 * bm if two and not tbl else bm
+        tbl = w256 and not dpair and not down_w256 and not wm_dn and rules.gate_up_pair_table()
+        pad = 2 * bm if (two and not tbl) or mx_wide else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
         g.update(
             bm=bm,
             long=long,
+            # Each column tile gathers the same input rows. Beyond
+            # sixteen passes, stage FP8 once and use contiguous TMA.
+            gather_input=long and (not self.mx or cdiv(N1, s.gate_up.block_n) <= 16),
             two=two,
             w256=w256,
             tbl=tbl,
@@ -874,6 +902,9 @@ class CuteMoE:
             # the pair table (ScatterChunks(pairs)): the token-major down pairs', the gate/up's, the w256 down's over
             # rows padded to 128
             ptab=dpair or tbl or (down_w256 and pad == bm),
+            wm_dn=wm_dn,
+            wm_gu=wm_gu,
+            mx_wide=mx_wide,
             die_w1=die_w1,
             die_w2=die_w2,
             pad=pad,
@@ -946,7 +977,7 @@ class CuteMoE:
             q=0
             if sfm == 2
             else rows * 4
-            if sfm == 3 and long
+            if g["gather_input"]
             else rows * H // self.x_pack,
             sf=0
             if sfm == 2
@@ -1376,12 +1407,12 @@ class CuteMoE:
             tbase=ws.view("tbase", (tiles,), i32) if c.place else dummy,
             pairs=ws.view("pairs", (tiles + 1,), i32) if g["ptab"] else dummy,
             ecount=ws.view("ecount", (E,), i32) if c.ranked else dummy,
-            # Long NVFP4 batches keep token indices. MXFP8 stages the
-            # complete rows and packed scale tiles for the TMA.
+            # The long gather path keeps one Int32 token per padded
+            # row. MX still stages its scales in the packed TMA layout.
             q=dummy
             if self.mx and c.ns
             else ws.view("q", (rows, 4))
-            if long and not self.mx
+            if g["gather_input"]
             else ws.view("q", (rows, H // self.x_pack)),
             sf=(
                 ws.view("sf", (rows, H // self.sf_vec))
@@ -1476,6 +1507,7 @@ class CuteMoE:
                 base=base,
                 row_scales=self.row_scales,
                 pairs=g["ptab"],
+                mx_gather=self.mx and g["gather_input"],
                 totals_first=atomic_offsets(m, long),
                 block_scales=g["w256"],
                 mx=self.mx,
@@ -1620,7 +1652,7 @@ class CuteMoE:
             claim_tiles=c.gu_claim,
             x_sf_gather=sf_gather,
             two_cta=two,
-            x_gather=(long and not self.mx) or ns,
+            x_gather=g["gather_input"] or ns,
             activation=self.activation,
             route_rows=T if ns else 0,
             place_tiles=place,
@@ -1638,10 +1670,24 @@ class CuteMoE:
             # sm_107a: the 1-CTA token-major gate/up's weights with the 128 B L2 promotion (not by die, below)
             w_l2_256=rules.gate_up_w_l2_256(H, long, two),
             worker_regs=rules.gate_up_worker_regs(long, self.gated),
-            trigger_early=not self.mx and self._long_down_pdl(b),
+            trigger_early=self._long_down_pdl(b),
         )
         if self.mx:
             gkw.update(mx=True, acc_stages=1 if long else 2)
+            if g["wm_gu"]:
+                gu = gu._replace(block_n=128)
+                gkw.update(
+                    token_major=False,
+                    two_cta=True,
+                    acc_stages=1 if g["mx_wide"] else 2,
+                    mx_wide=g["mx_wide"],
+                    w_l2_256=False,
+                    evict_weights=False,
+                )
+            if not long:
+                gkw["w_l2_256"] = self.gated and mx_promote_gate_up(
+                    m, T, self.E_total, E, N1, H, self.sms
+                )
             gu = self._mx_stages(N1, H, bm, gu, True, gkw)
             return _GemmSpec(gu, gkw, False, "w1")
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
@@ -1708,7 +1754,7 @@ class CuteMoE:
             # the activation rows: the MoE input's (x_gather; no Scatter) or the scatter's copies; their
             # block scales: the input's (modes 1, 2) or the scatter's copy; row scales likewise
             _arg("q", self.x_dtype, 16)
-            if (long and not self.mx) or ns
+            if g["gather_input"] or ns
             else _ptr(v.q, self.x_dtype, 32),
             _arg("sf", self.sf_dtype, 16)
             if sf_gather in (1, 2)
@@ -1724,7 +1770,7 @@ class CuteMoE:
             tok=v.eroute
             if ns
             else v.q
-            if long and not self.mx
+            if g["gather_input"]
             else v.sf
             if sf_gather == 1
             else None,
@@ -1739,15 +1785,15 @@ class CuteMoE:
         )
 
     def _mx_stages(self, n, k, bm, tiles, act, kw):
-        """Fill one CTA with unpacked operands. Keep two CTAs if each can
-        stage a full K loop in half an SM. Gather adds a third warpgroup
-        to the weight-major kernel and prevents two resident CTAs."""
+        """Keep two CTAs for a fully staged K loop or a K128 ReLU projection.
+        Gather adds a third warpgroup and prevents two resident CTAs."""
         bk = tiles.block_k
         if bm <= 64 and not kw.get("x_gather"):
             half = GroupedGemm.fit_stages(
                 n, k, bm, bk, act, capacity=self.sm_bytes // 2 - 1024, **kw
             )
-            if half >= max(2, cdiv(k, bk)):
+            overlap = act and not self.gated and bm == 64 and bk == 128
+            if half >= 2 and (overlap or half >= cdiv(k, bk)):
                 return tiles._replace(stages=half)
         stages = self._most_stages(n, k, bm, tiles, act, self.cta_smem, **kw)
         return tiles._replace(stages=min(stages, 4 * cdiv(k, bk)))
@@ -1768,15 +1814,16 @@ class CuteMoE:
         if self.mx:
             eroute = ns and fused
             dp = g["dpair"]
-            tm = long and (fused or dp)
-            wm2 = long and not tm and two_cta_down(m, T, H, k2, E)
+            tm = long and (fused or dp) and not g["wm_dn"]
+            wm2 = g["wm_dn"] or (long and not tm and two_cta_down(m, T, H, k2, E))
             dn = g["s"].down
             if dp:
                 dn = dn._replace(block_n=256)
-            acc = 1 if dp else 2
+            acc = 1 if dp or g["mx_wide"] else 2
             kw = dict(
                 mx=True,
-                launch_pdl=pdl,
+                mx_wide=g["mx_wide"],
+                launch_pdl=pdl or self._long_down_pdl(b),
                 unit_a_gs=not fused,
                 fused_out=fused,
                 clear=E if fused and not long else 0,
@@ -1784,9 +1831,9 @@ class CuteMoE:
                 token_major=tm,
                 two_cta=dp or wm2,
                 pair_table=dp,
-                skip_empty=two_rows and not dp,
+                skip_empty=two_rows and not dp and not g["mx_wide"],
                 claim_tiles=c.dn_claim,
-                evict_weights=not dp and weight_evict("DN", m),
+                evict_weights=not dp and not wm2 and weight_evict("DN", m),
                 l2_tiles=down_l2_tiles(m, H, k2) if not long else 0,
                 acc_stages=acc,
             )
@@ -2088,19 +2135,16 @@ class CuteMoE:
     def _long_down_pdl(self, b):
         """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
         at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
-        ``rules.long_pdl`` and the down GEMM is 1-CTA: not the token-major pairs (``dpair``), the w256 pairs
-        (``down_w256``, also over 128-row padding) or the unfused weight-major pairs (``two_cta_down``), and not
-        skipping 256-row padding (``two_rows``). Before its wait
+        ``mx_long_pdl`` or ``rules.long_pdl`` allows it and the down is 1-CTA, i.e. not as CTA pairs (``down_pairs``, unfused ``two_cta_down``) and
+        not after the gate/up's CTA pairs (it skips their padding's empty row blocks, ``skip_empty``). Before its wait
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
-        if (
-            not g["long"]
-            or g["two_rows"]
-            or g["dpair"]
-            or g["down_w256"]
-            or not self.rules.long_pdl(self.H)
-        ):
+        if not g["long"] or g["two_rows"] or g["down_w256"] or g["dpair"] or g["wm_dn"] or g["wm_gu"]:
+            return False
+        if self.mx:
+            return mx_long_pdl(self.I, self.fused_finalize, self.cta_smem)
+        elif not self.rules.long_pdl(self.H):
             return False
         return self.fused_finalize or not two_cta_down(
             b.m, self.topk, self.H, self.I, self.E

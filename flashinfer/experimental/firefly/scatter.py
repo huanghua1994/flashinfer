@@ -580,9 +580,8 @@ def _chunk_store(
 
 class ScatterChunks:
     """Long batches: scatter with in-kernel placement, organized around the routing kernel's counting chunks (the
-    input arrives quantized; each routed row gets its token, for the long batches' gate/up that gathers the FP4 rows
-    itself, and copies of the token's row-major block scales and row scale; with ``block_scales`` BlockScales writes
-    the block scales instead).
+    gate/up gathers from the original input by token or stages MXFP8 rows here. MX block scales are always
+    stored in the packed layout, even when only the token index is kept for each routed row).
 
     A CTA takes ``tokens_per_cta`` tokens of one chunk (two warps per token), issues all its global loads first (the
     tokens' block scales and row scales, the experts' totals and the chunk's offsets, the chunk's ids), scans the
@@ -599,6 +598,7 @@ class ScatterChunks:
     """
 
     mx = False
+    mx_gather = False
 
     def __init__(
         self,
@@ -616,12 +616,14 @@ class ScatterChunks:
         totals_first=False,
         mx=False,
         block_scales=False,
+        mx_gather=False,
     ):
         # block_scales: BlockScales writes the block scales (in the 128x4 layout, after this kernel), so this kernel
         # does not copy them (the gate/up as weight-major CTA pairs, GroupedGemm w256)
         self.block_scales = block_scales
         if mx:
             self.mx = True
+            self.mx_gather = mx_gather
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
@@ -814,7 +816,7 @@ class ScatterChunks:
             tp,
             K,
             64,
-            rows=self.mx,
+            rows=self.mx and not self.mx_gather,
             row_scale=self.row_scales,
             scales=not self.block_scales,
             mx=self.mx,
@@ -1071,8 +1073,11 @@ class ScatterChunks:
                 row = rows_s[p * T + slot]
                 if row >= 0:  # a skipped route has no row
                     if cutlass.const_expr(self.mx):
-                        # Stage the row once for all FC1 weight tiles. The
-                        # chunk scan already published routing metadata.
+                        # With gather, qv is empty. Store only the token
+                        # index and the same packed scale words as for TMA.
+                        if cutlass.const_expr(self.mx_gather):
+                            if tp == 0:
+                                st_u32(qb + Int64(row) * 4, Uint32(token))
                         _scatter_store(
                             qv,
                             sw,

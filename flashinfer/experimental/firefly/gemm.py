@@ -532,14 +532,24 @@ def ld_shared_v2_f32(addr):
 _TMAPS = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
 
 
+def mx_pair_half(live):
+    """A two-CTA MMA takes eight activation rows per CTA per N step."""
+    return ((live + 15) // 16) * 8
+
+
 def bar_sync(barrier_id: int, threads: int):
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
 
 
-def bar_sync_cta(barrier_id: int):
-    """CTA-wide ``barrier.sync`` without ``.aligned``, for barriers the warp roles reach from different
-    instructions (``cute.arch.barrier`` emits ``bar.sync``, i.e. ``barrier.sync.aligned``)."""
-    nvvm.barrier_cta_sync(Int32(barrier_id).ir_value(), aligned=False)
+def bar_sync_cta(barrier_id: int, threads: int = 0):
+    """Unaligned barrier for warp roles reaching different instructions.
+    A zero thread count selects the whole CTA.
+    """
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(),
+        thread_count=Int32(threads).ir_value() if threads else None,
+        aligned=False,
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -655,8 +665,8 @@ class GroupedGemm:
             the bn weight rows and the weight scales of all bn rows, and stores its 128 tokens' outputs. The rows must
             be padded to 256 per expert (pair tile p: the 128-row blocks 2 p and 2 p + 1;
             ``ScatterChunks(pad_m=256)``). Token-major without act (the long batches' down GEMM, bn 256): the same
-            MMAs over the pair tiles of ``pair_table``. Weight-major (``wm2``: the long batches' unfused down
-            GEMM, bm 128, bn 128, n % 256 == 0): MMAs of 256 weight rows x bm tokens; pair tile q covers row block
+            MMAs over the pair tiles of ``pair_table``. Weight-major (``wm2``, both MX projections or
+            unfused NVFP4 down, bm 128, bn 128, n % 256 == 0): MMAs of 256 weight rows x bm tokens; pair tile q covers row block
             q // (n / 256) and N tiles 2 (q % (n / 256)) + rank; each CTA loads its 128 weight rows, half of the bm
             tokens and the activation scales of all bm, and stores its 128 weight rows' outputs for the bm tokens.
             Weight-major with act (``w256``: the long batches' gated gate/up, bm 128, bn 128, K 256, x_gather, rows
@@ -674,13 +684,16 @@ class GroupedGemm:
             token table), ``sfa_ptr`` is the intermediate's block scales (the gate/up's epilogue writes them in the
             128x4 layout per 128-row block), and the eight epilogue warps store BF16 rows as ``_epilogue_weight_major``
             does, one row block per warpgroup (``_epilogue_w256_down``).
+        mx_wide: Pair two consecutive 128-row blocks of the same expert. Both projections share the
+            256-row padding and split a single 256-column accumulator between two warpgroups.
         skip_empty: Weight-major without PDL or claiming (the down GEMM after a two_cta gate/up): every role skips the
             row blocks at or past their expert's routes (the empty half of a 256-row padding), in the same sequence.
         fused_out: The down GEMM's fused finalize (``CuteMoE(use_fused_finalize=True)``): the epilogue adds
             acc * w_gs * a_gs[row] (a_gs: each row's routing weight) into the BF16 output row [tokens, N] of the row's
             token (rowtok_ptr: Int32 [rows]) instead of storing BF16 rows [rows, N]; the output is zeroed before
             (``Scatter(fused)``, ``ScatterChunks(fused)``). Short batches: weight-major with BF16 atomic adds
-            (``_epilogue_fused``); long batches: token-major (``token_major``) with one bulk reduce per row
+            (``_epilogue_fused``), also used by MX weight-major pairs. Long token-major batches
+            use one bulk reduce per row
             (``_epilogue_token_major_fused``), 1-CTA or as CTA pairs (``two_cta``, ``pair_table``).
         pair_table: The token-major down GEMM's CTA pairs' tiles (fused_out, or the long batches' unfused down GEMM:
             each tile row stored into its row of out [rows, N] with one bulk copy): count_ptr holds the pair tiles'
@@ -711,6 +724,7 @@ class GroupedGemm:
 
     # Defaults live on the class so existing launch configurations keep their keys.
     mx = False
+    row_blocks = 1
     sf_vec = SF_VEC
     x_dtype = cutlass.Float4E2M1FN
     w_storage = cutlass.Float4E2M1FN
@@ -758,14 +772,27 @@ class GroupedGemm:
         worker_regs=32,
         w256=False,
         mx=False,
+        mx_wide=False,
     ):
+        if mx_wide:
+            if not (
+                mx
+                and two_cta
+                and not token_major
+                and not skip_empty
+                and acc_stages == 1
+                and bk == 128
+            ):
+                raise ValueError(
+                    "Wide MX tiles require a weight-major pair with one accumulator"
+                )
+            self.row_blocks = 2
         if mx:
             if (
                 k128
                 or wpair
                 or wide
                 or x_sf_gather not in (0, 2)
-                or (two_cta and act and bn != 256)
                 or (not fused_out and not unit_a_gs)
                 or die
                 or wsplit
@@ -816,9 +843,9 @@ class GroupedGemm:
         # the rows tile + j * num_tiles (CTA pairs: each CTA its half of the columns); without tiles, CTA b the rows
         # b + j * grid. The load warp only issues the weights' TMA there (x_gather): it has the slack.
         self.zero_rows = zero_rows
-        assert not zero_rows or (x_gather and (token_major or (two_cta and act))) or (mx and token_major), (
-            "zero_rows: the long batches' gate/up"
-        )
+        assert not zero_rows or (
+            act and (x_gather or (mx and (token_major or two_cta)))
+        ), "zero_rows requires a long gate/up"
         self.place_words = 3 * max_tiles + 1 if place_tiles else 0
         assert not place_tiles or (
             act
@@ -873,12 +900,12 @@ class GroupedGemm:
                 n % bn == 0
                 or (
                     n % 128 == 0
-                    # the token-major (bn 256), 1-CTA, non-gated gate/up only
+                    # Only MX supports a pair on a partial projection tile.
                     and act
                     and not self.gated
                     and bn == 256
                     and token_major
-                    and not two_cta
+                    and (mx or not two_cta)
                 )
             )
             and (k % bk == 0 or (k_tail and k % 128 == 0))
@@ -929,7 +956,7 @@ class GroupedGemm:
         # CUTLASS's 2-CTA pipelines do (``mbarrier.arrive.shared::cluster`` with .cta semantics). The TMEM is freed
         # after a cluster-scope handshake.
         self.two_cta = two_cta
-        # wm2 (weight-major two_cta: the long batches' unfused down GEMM): the pair's MMA covers 256 weight rows (each
+        # wm2 (weight-major two_cta): the pair's MMA covers 256 weight rows (each
         # CTA its 128: N tile 2 (q % TNT) + rank of pair tile q) x bm tokens (each CTA loads bm / 2 of them and the
         # activation scales of all bm; w256: see below); each CTA's accumulator holds its 128 weight rows x the bm
         # tokens
@@ -938,7 +965,9 @@ class GroupedGemm:
         # unfused down GEMM; class docstring): the pair's MMA covers 256 weight rows (each CTA its 128) x the live
         # tokens of an expert's 256-row pair rounded up to 16 (N, per tile from the limits); each CTA's accumulator
         # holds its 128 weight rows x the N tokens, and its two epilogue warpgroups take the pair's two row blocks
-        self.w256 = two_cta and not self.token_major and (bool(act) or w256)
+        self.w256 = self.wm2 and not mx and (bool(act) or w256)
+        if self.w256:
+            self.row_blocks = 2
         self.rotation = ()
         assert not self.w256 or (
             x_gather
@@ -955,7 +984,7 @@ class GroupedGemm:
             (self.token_major and not launch_pdl and not claim_tiles)
             or (
                 self.wm2
-                and not fused_out
+                and (mx or not fused_out)
                 and not launch_pdl
                 and not claim_tiles
                 and x_sf_gather == (3 if self.w256 else 0)
@@ -963,19 +992,18 @@ class GroupedGemm:
                 and bm == 128
                 and n % 256 == 0
             )
-        ), (
-            "two_cta: the token-major or weight-major gate/up, or the weight-major unfused down GEMM"
-        )
+        ), "two_cta needs whole pairs without PDL or tile claims"
         self.cta_bn = bn // 2 if two_cta and self.token_major else bn
-        # (w256: each CTA's smem holds up to bm = 128 of the pair's tokens)
-        self.cta_bm = bm // 2 if self.wm2 and not self.w256 else bm
+        self.cta_bm = bm * self.row_blocks // 2 if self.wm2 else bm
         self.dealloc_n = (
             1 if two_cta else 0
         )  # the pair's TMEM handshake barrier (weight-major layout: wm2 only)
         # the tile enumeration: tiles per row block (wm2: pairs of N tiles) and rows per tile (token-major and w256
         # pairs: 2 bm; pair_table: 1, counting pairs)
         self.tnt = self.nt // 2 if self.wm2 else self.nt
-        self.pair_rows = 2 * bm if two_cta and (self.token_major or self.w256) else bm
+        self.pair_rows = (
+            2 * bm if two_cta and self.token_major else self.row_blocks * bm
+        )
         # pair_table (class docstring): the token-major down pairs' tiles from the table (count_ptr: pair tiles), or
         # the w256 GEMMs' over rows padded to 128 (their table after the count at count_ptr, tb_ptr as without it)
         self.pair_table = pair_table
@@ -990,17 +1018,16 @@ class GroupedGemm:
         # the MMA instruction's M x N (cta_group::2: both CTAs' rows; w256: N at most 256, the tile's own N in its
         # instruction descriptor, _mma_warp_raw)
         if self.wm2:
-            self.mma_shape = (2 * bn, 256 if self.w256 else bm)
+            self.mma_shape = (2 * bn, self.row_blocks * bm)
         elif two_cta:
             self.mma_shape = (2 * bm, bn)
         else:
             self.mma_shape = None  # mma_mn
-        # stage_ready arrivals: the load warp's expect_tx (two_cta: the leader's), and the scale warps with
-        # x_sf_gather (two_cta, x_sf_gather 3: both CTAs' convert warps)
-        if two_cta:
-            self.ready_count = 3 if x_sf_gather else 1
-        else:
-            self.ready_count = 2 if x_sf_gather else 1
+        # The load warp posts expect_tx. With gathered rows or scales,
+        # one fence warp per CTA also signals each stage on the leader.
+        self.ready_count = 1
+        if x_gather or x_sf_gather:
+            self.ready_count += 2 if two_cta else 1
         self.skip_empty = skip_empty
         assert not skip_empty or not (
             (self.token_major and act) or claim_tiles or launch_pdl
@@ -1014,17 +1041,18 @@ class GroupedGemm:
         if self.w256:  # both warpgroups' (the pair's two row blocks)
             self.scales_bytes *= 2
             self.sfo_bytes *= 2
-        # fused_out weight-major: only the short batches' down GEMM (PDL); the long batches' is token-major
+        elif fused_out:
+            self.scales_bytes *= self.row_blocks
         assert not fused_out or (
             not act
             and not unit_a_gs
             and (
-                (self.token_major and not launch_pdl) or (launch_pdl and not skip_empty)
+                (self.token_major and not launch_pdl)
+                or (mx and self.wm2 and not skip_empty)
+                or (launch_pdl and not skip_empty)
             )
-        ), (
-            "fused_out: the weight-major down GEMM of a short batch, or the token-major one of a long batch"
-        )
-        assert not clear or fused_out or token_major or self.w256
+        ), "fused_out requires a down projection with routing weights"
+        assert not clear or fused_out or token_major or self.w256 or (mx and self.wm2 and act)
         self.fused_out, self.clear = fused_out, clear
         # claim_tiles: each CTA's first two tiles are round-robin, the rest claimed. The load warp runs at most
         # 1 + ceil(stages / KT) tiles ahead of the epilogue, so a ring one deeper never makes it wait for a free slot.
@@ -1112,15 +1140,24 @@ class GroupedGemm:
         self.ab_dtype = cutlass.Float4E2M1FN
         self.sf_dtype = cutlass.Float8E8M0FNU if mx else cutlass.Float8E4M3FN
         # Warp roles: the epilogue warps, then the worker warpgroup (and the gather warpgroup with x_gather).
-        self.D = 8 if self.token_major or self.w256 else 4
-        # x_gather (the long batches' gate/up, token-major or w256; the w256 down GEMM by row, x_rows): the activation
-        # rows are the MoE input's [tokens, K / 2] at
+        # Each warpgroup handles half the tokens, except for plain
+        # stores that can cover a single row block in one warpgroup.
+        split_write = self.wm2 and mx and (act or fused_out or self.row_blocks == 2)
+        self.D = 8 if self.token_major or self.w256 or split_write else 4
+        # x_gather (the long batches' gate/up): the activation rows are the MoE input at
         # a_ptr, gathered per stage by token (rowtok_ptr: Int32 [rows]) with 16-byte cp.async by a fourth warpgroup
         # (thread g: chunk g % 8 of rows g / 8 + 16 i), 128B-swizzled as the TMA would, completing on a_full (one
         # cp.async.mbarrier.arrive.noinc per thread); the scale-convert warps wait for it before their proxy fence
         self.x_gather = x_gather
         assert (
             not x_gather
+            or (
+                (self.token_major or self.wm2)
+                and act
+                and mx
+                and bk == 128
+                and not x_sf_gather
+            )
             or (self.token_major and act and bk == 256 and x_sf_gather == 3)
             or (not self.token_major and act and x_sf_gather == 2)
             or self.w256
@@ -1128,7 +1165,7 @@ class GroupedGemm:
         self.G = 4 if x_gather else 0
         order = (
             ["sfg0", "sfg1", "mma", "load"]
-            if x_sf_gather
+            if x_sf_gather or x_gather
             else ["pad", "pad", "mma", "load"]
         )
         self.role_warp = {r: self.D + i for i, r in enumerate(order) if r != "pad"}
@@ -1152,7 +1189,7 @@ class GroupedGemm:
         self.a_bytes = self.cta_bm * bk * self.x_dtype.width // 8
         sf_atoms = bk // (4 * self.sf_vec)
         self.wsf_bytes = bn // 128 * sf_atoms * 512 * self.wslots
-        self.asf_bytes = sf_atoms * 512 * (2 if self.w256 else 1)
+        self.asf_bytes = sf_atoms * 512 * self.row_blocks
         # bytes the TMA brings per stage on stage_ready (activation scales: separately with x_sf_gather)
         self.stage_bytes = (
             w_tx
@@ -1174,13 +1211,11 @@ class GroupedGemm:
         else:  # the other weight-major epilogues need none (their SwiGLU pairs are in-thread)
             self.scratch_bytes = 0
         # TMEM: accumulator, then weight scales, then activation scales.
-        self.acc_cols = (
-            256 if self.w256 else bn if self.token_major else bm * self.wslots
-        )
+        self.acc_cols = bn if self.token_major else bm * self.wslots * self.row_blocks
         # Weight-major epilogue: tcgen05.ld.32x32b.x{bm} below 64 tokens, else x64 chunks.
         self.ld_rep = min(bm, 64)
         self.wsf_cols = bn // 128 * 4 * sf_atoms * self.wslots
-        self.asf_cols = 4 * sf_atoms * (2 if self.w256 else 1)
+        self.asf_cols = 4 * sf_atoms * self.row_blocks
         used = self.acc_cols * self.acc_stages + self.wsf_cols + self.asf_cols
         self.tmem_cols = max(32, 1 << (used - 1).bit_length())
         if self.wide:
@@ -1196,7 +1231,10 @@ class GroupedGemm:
         # 8-token chunks past the tile's routes): less tensor work and fewer shared-memory operand reads, i.e. less
         # energy per call, which at the GPU's power limit is a higher clock (0.2-1.9% faster there in the padded
         # tiles, unchanged in short bursts). At bm 16 (short K loops, a few live tokens) the per-tile read of the
-        # limit on the MMA warp's path costs more than it saves (up to 1% slower). wm2: the pair's N columns are
+        # limit on the MMA warp's path costs more than it saves (up to 1% slower).
+        # MX pairs split the rounded live prefix evenly between CTAs.
+        # For two row blocks both CTAs read both scale atoms, since the
+        # split can fall inside the first one. In NVFP4 wm2 the pair's N columns are
         # N / 2 rows of each CTA's tokens (bm / 2 each), so N shrinks only where the live tokens fit in the first
         # CTA's half: N = 2 x their count rounded up to 8 (the columns past N / 2 are the second CTA's padding rows;
         # columns below N / 2 stay tokens 0 .. N / 2 - 1), else bm (up to 1.5% faster in the tails of the experts).
@@ -1427,7 +1465,7 @@ class GroupedGemm:
                 self.tiled_mma_sfb,
                 self.mma_tiler_sfb,
                 self.sf_vec,
-                sb * (2 if self.w256 else 1),
+                sb * self.row_blocks,
             )
         else:
             self.sfb_smem = blockscaled_utils.make_smem_layout_sfb(
@@ -1876,7 +1914,7 @@ class GroupedGemm:
                         cute.arch.mbarrier_init(
                             st.tile_empty.data_ptr() + s,
                             (4 if self.x_sf_gather else 2)
-                            + (1 if self.x_gather and not self.token_major else 0),
+                            + (1 if self.x_gather and self.x_sf_gather == 2 else 0),
                         )
                 cute.arch.mbarrier_init_fence()
             bar_sync_cta(1)
@@ -1960,11 +1998,11 @@ class GroupedGemm:
             elif cutlass.const_expr(self.token_major):
                 self._epilogue_token_major(*ea, osf, rank)
             elif cutlass.const_expr(self.act and self.mx):
-                self._epilogue_mx_act(*ea, osf)
+                self._epilogue_mx_act(*ea, osf, rank)
             elif cutlass.const_expr(self.act):
                 self._epilogue_weight_major_act(*ea, osf, rowtok, tbt, rank, qtab=qtab)
             elif cutlass.const_expr(self.fused_out):
-                self._epilogue_fused(*ea, rowtok, tbt)
+                self._epilogue_fused(*ea, rowtok, tbt, rank)
             elif cutlass.const_expr(self.w256):
                 self._epilogue_w256_down(*ea, rank, qtab=qtab)
             else:
@@ -2084,7 +2122,7 @@ class GroupedGemm:
                     xsf_raw=xsf_raw,
                     qtab=qtab,
                 )
-            if cutlass.const_expr(self.x_gather and (self.token_major or self.w256)):
+            if cutlass.const_expr(self.x_gather and self.x_sf_gather != 2):
                 if warp >= self.D + 4:
                     self._gather_warps(
                         st,
@@ -2099,9 +2137,7 @@ class GroupedGemm:
                         rank,
                         qtab=qtab,
                     )
-            if cutlass.const_expr(
-                self.x_gather and not self.token_major and not self.w256
-            ):
+            if cutlass.const_expr(self.x_gather and self.x_sf_gather == 2):
                 if warp >= self.D + 4:
                     self._gather_warps_wm(
                         st,
@@ -2117,12 +2153,16 @@ class GroupedGemm:
                         num_tiles,
                         stage_free,
                     )
-            if cutlass.const_expr(self.x_sf_gather):
-                if cutlass.const_expr(self.x_sf_gather == 2):
+            if cutlass.const_expr(self.x_sf_gather or self.x_gather):
+                if cutlass.const_expr(self.x_sf_gather in (0, 2)):
+                    # The long MX path gathers only data. Packed scales
+                    # arrive via TMA on the same barrier as the weights.
+                    bi = bidx // 2 if TWO else bidx
+                    gs = grid // 2 if TWO else grid
                     if warp == self.role_warp["sfg0"]:
-                        self._sf_fence_warp(st, bidx, grid, num_tiles, stage_ready, 0)
+                        self._sf_fence_warp(st, bi, gs, num_tiles, stage_ready, 0)
                     if warp == self.role_warp["sfg1"]:
-                        self._sf_fence_warp(st, bidx, grid, num_tiles, stage_ready, 1)
+                        self._sf_fence_warp(st, bi, gs, num_tiles, stage_ready, 1)
                 elif cutlass.const_expr(self.x_sf_gather == 3):
                     if warp == self.role_warp["sfg0"]:
                         self._sf_convert_warp(
@@ -2385,7 +2425,7 @@ class GroupedGemm:
         # 256 B L2 promotion through per-CTA descriptor copies: the token-major GEMMs' operands and the K-128 w256
         # gate/up's weights (weights only, with w_l2_256; its gathered activations take no TMA).
         if cutlass.const_expr(
-            self.token_major or (self.w256 and self.k128 and self.act)
+            self.token_major or (self.mx and self.act) or (self.w256 and self.k128 and self.act)
         ):
             # Operands only; the scales' loads use the kernel-parameter descriptors.
             if cutlass.const_expr(self.w_l2_256):
@@ -2497,6 +2537,7 @@ class GroupedGemm:
             wtile = experts[mb] * NT + tile % NT
             wtile_b = wtile
             xb = mb
+            x_tiles = tXg
             # (w256: the pair's second row block, whose scales the stages copy)
             mb2 = mb
             if cutlass.const_expr(self.w256):
@@ -2516,9 +2557,20 @@ class GroupedGemm:
             elif cutlass.const_expr(self.wm2):
                 # pair tile q: row block q // TNT (both CTAs), this CTA's 128 weight rows (N tile 2 (q % TNT) + rank),
                 # its bm / 2 tokens (B tile 2 mb + rank), the activation scales of all bm tokens (mb)
+                mb = self.row_blocks * (tile // TNT)
                 wtile = experts[mb] * NT + 2 * (tile % TNT) + rank
                 wtile_b = wtile
                 xb = 2 * mb + rank
+                if cutlass.const_expr(self.mx and not self.x_gather):
+                    # Keep the full TMA box. Offset its origin so the
+                    # second CTA starts at half the live MMA width.
+                    live = cutlass.min(
+                        limits[mb] - mb * self.bm, self.bm * self.row_blocks
+                    )
+                    half = mx_pair_half(live)
+                    x_origin = cute.domain_offset((rank * half, 0, 0), mB)
+                    x_tiles = cute.make_tensor(x_origin.iterator, tXg.layout)
+                    xb = 2 * (tile // TNT)
             elif cutlass.const_expr(self.two_cta):
                 # this CTA's 128 tokens of the pair tile and its half of the bn weight rows (128-row tiles); the
                 # weight scales of all bn rows (pair_table: the tokens of block b0 + rank, b0's expert's weights)
@@ -2568,9 +2620,14 @@ class GroupedGemm:
                                 bar, self.stage_bytes
                             )
                     if cutlass.const_expr(self.n_tail):  # (N tile, K tile, expert)
+                        # A pair loads one 128-row weight half per CTA.
+                        # Both CTAs need the full tile of weight scales.
+                        wn = tile % NT
+                        if cutlass.const_expr(self.two_cta):
+                            wn = 2 * wn + rank
                         cute.copy(
                             tma_w,
-                            tWg[(None, tile % NT, kt, experts[mb])],
+                            tWg[(None, wn, kt, experts[mb])],
                             tWs[(None, slot)],
                             tma_bar_ptr=bar,
                             cache_policy=pol,
@@ -2619,18 +2676,19 @@ class GroupedGemm:
                 if cutlass.const_expr(not self.x_gather):
                     cute.copy(
                         tma_x,
-                        tXg[(None, xb, kt, 0)],
+                        x_tiles[(None, xb, kt, 0)],
                         tXs[(None, slot)],
                         tma_bar_ptr=bar,
                         **dx,
                     )
                 if cutlass.const_expr(not self.x_sf_gather):
-                    cute.copy(
-                        tma_xsf,
-                        tXSFg[(None, mb, kt, 0)],
-                        tXSFs[(None, slot)],
-                        tma_bar_ptr=bar,
-                    )
+                    for sfpart in cutlass.range_constexpr(self.row_blocks):
+                        cute.copy(
+                            tma_xsf,
+                            tXSFg[(None, mb + sfpart, kt, 0)],
+                            tXSFs[(None, slot * self.row_blocks + sfpart)],
+                            tma_bar_ptr=bar,
+                        )
                 if cutlass.const_expr(self.w256):
                     # the two row blocks' scales of the stage, already in the 128x4 layout (scatter.BlockScales):
                     # one bulk copy of 512 B per 64 K each, nothing to convert
@@ -3120,7 +3178,7 @@ class GroupedGemm:
         qtab=None,
     ):
         """x_gather: the stages' activation rows from the input by token (see __init__). Thread g of the 128 takes
-        16-byte chunk c = g % 8 of rows r = g / 8 + 16 i (i < 8): source row token(r), bytes kt * 128 + 16 c; in the
+        16-byte chunk c = g % 8 of rows r = g / 8 + 16 i (16 i < cta_bm): source row token(r), bytes kt * 128 + 16 c; in the
         stage at r * 128 + (c ^ (r % 8)) * 16 (128B swizzle; r % 8 = g / 8 % 8 for every i). Rows at or past the
         tile's limit are not loaded (padding: never stored). x_rows (the w256 down GEMM): by row instead."""
         NT = self.nt
@@ -3128,7 +3186,7 @@ class GroupedGemm:
         g = tidx - 32 * (self.D + 4)
         c = g % 8
         r0 = g // 8
-        RB = self.k // 2  # bytes per input row
+        RB = self.k * self.x_dtype.width // 8
         rt = cute.make_tensor(
             cute.make_ptr(
                 Int32, rowtok.toint(), cute.AddressSpace.gmem, assumed_align=4
@@ -3155,6 +3213,12 @@ class GroupedGemm:
                 )
                 row0 = mb0 * self.bm + rank * hn + r0
                 lim = cutlass.min(limits[mb0], mb0 * self.bm + rank * hn + hn)
+            elif cutlass.const_expr(self.wm2):
+                mb = self.row_blocks * (tile // self.tnt)
+                live = cutlass.min(limits[mb] - mb * self.bm, self.bm * self.row_blocks)
+                half = mx_pair_half(live)
+                row0 = mb * self.bm + rank * half + r0
+                lim = mb * self.bm + cutlass.min(live, (rank + 1) * half)
             else:
                 mb = tile // NT
                 if cutlass.const_expr(self.two_cta):
@@ -3163,16 +3227,16 @@ class GroupedGemm:
                 lim = limits[mb]
             if cutlass.const_expr(self.x_rows):
                 # (the w256 down GEMM: the intermediate's rows themselves, up to the pair's last live row)
-                toks = [cutlass.min(row0 + 16 * i, lim - 1) for i in range(8)]
+                toks = [cutlass.min(row0 + 16 * i, lim - 1) for i in range(self.cta_bm // 16)]
             elif cutlass.const_expr(self.w256 and self.pair_table):
                 # (rows padded to 128: the tokens read only up to the pair's last live row)
-                toks = [rt[cutlass.min(row0 + 16 * i, lim - 1)] for i in range(8)]
+                toks = [rt[cutlass.min(row0 + 16 * i, lim - 1)] for i in range(self.cta_bm // 16)]
             else:
-                toks = [rt[row0 + 16 * i] for i in range(8)]
+                toks = [rt[row0 + 16 * i] for i in range(self.cta_bm // 16)]
             for kt in cutlass.range(KT, unroll=1):
                 cute.arch.mbarrier_wait(stage_free + slot, phase ^ 1)
                 dst = sbase + slot * self.a_bytes
-                for i in cutlass.range_constexpr(8):
+                for i in cutlass.range_constexpr(self.cta_bm // 16):
                     if row0 + 16 * i < lim:
                         nvvm.cp_async_shared_global(
                             smem_ptr(Uint8, dst + 2048 * i, 16).to_llvm_ptr(),
@@ -3275,8 +3339,8 @@ class GroupedGemm:
     def _sf_fence_warp(
         self, st, bidx, grid, num_tiles, stage_ready, par: cutlass.Constexpr
     ):
-        """x_sf_gather 2: the slots s % 2 == ``par``: once the gather warps' rows and scales of a stage have landed
-        (a_full), fence the async proxy and arrive on the stage (its second producer, after the TMA's weights)."""
+        """For slots s % 2 == ``par``, wait for the gathered data and any
+        gathered scales before signaling the MMA warp on the leader."""
         KT = self.k // self.bk
         a_full = st.a_full.data_ptr()
         lane = cute.arch.lane_idx()
@@ -3291,7 +3355,12 @@ class GroupedGemm:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.sync_warp()
                     if lane == 0:
-                        cute.arch.mbarrier_arrive(stage_ready + slot)
+                        if cutlass.const_expr(self.two_cta):
+                            cute.arch.mbarrier_arrive(
+                                stage_ready + slot, 0, scope=nvvm.MemScopeKind.CTA
+                            )
+                        else:
+                            cute.arch.mbarrier_arrive(stage_ready + slot)
             tile = self._next_tile(st, tile, tile_idx, grid, num_tiles, 32)
             tile_idx += 1
 
@@ -3604,11 +3673,14 @@ class GroupedGemm:
                     (n >> 3) << 17
                 )
             elif cutlass.const_expr(self.live_n):
-                mb = tile // self.tnt
-                live = cutlass.min(limits[mb] - mb * self.bm, self.bm)
+                mb = self.row_blocks * (tile // self.tnt)
+                live = cutlass.min(limits[mb] - mb * self.bm, self.bm * self.row_blocks)
                 n = cutlass.max((live + 7) & Int32(-8), Int32(8))
                 if cutlass.const_expr(TWO):  # wm2
-                    n = cutlass.select_(live > self.bm // 2, Int32(self.bm), 2 * n)
+                    if cutlass.const_expr(self.mx):
+                        n = 2 * mx_pair_half(live)
+                    else:
+                        n = cutlass.select_(live > self.bm // 2, Int32(self.bm), 2 * n)
                 tile_idesc = Int32(
                     mma_idesc((self.mma_shape if TWO else self.mma_mn)[0], 0, formats)
                 ) | ((n >> 3) << 17)
@@ -3645,7 +3717,7 @@ class GroupedGemm:
                                 )
                     with cute.arch.elect_one():
                         # (w256: both 128-token blocks' scales of each 64 K, TMEM columns [K block][token block])
-                        SB = 2 if self.w256 else 1
+                        SB = self.row_blocks
                         for kc in cutlass.range_constexpr(KC):
                             for sb in cutlass.range_constexpr(SB):
                                 off = (sb * KC + kc) * 512
@@ -4367,6 +4439,11 @@ class GroupedGemm:
         NT = self.nt
         TNT = self.tnt
         bm = self.bm
+        local = tidx
+        if cutlass.const_expr(self.row_blocks == 2):
+            tmem_base = tmem_base + (tidx // 128) * bm
+            local = tidx % 128
+            warp = warp % 4
         lane = tidx % 32
         out_base = out.iterator.toint()
         a_gs_base = a_gs.iterator.toint()
@@ -4376,6 +4453,8 @@ class GroupedGemm:
             tile = self._skip(tile, grid, num_tiles, limits)
         while tile < num_tiles:
             mb = tile // TNT
+            if cutlass.const_expr(self.row_blocks == 2):
+                mb = 2 * mb + tidx // 128
             nb = tile % NT
             if cutlass.const_expr(self.wm2):
                 nb = 2 * (tile % TNT) + rank
@@ -4404,7 +4483,7 @@ class GroupedGemm:
                         bm,
                         1,
                         self.ld_rep,
-                        tidx,
+                        local,
                     )
                 )
             bar_sync(0, self.epi_threads)
@@ -4541,6 +4620,8 @@ class GroupedGemm:
         weights into wv, their tokens into tv, the tile expert's w_gs into gv (tile clamped to the launch's tiles)."""
         bm = self.bm
         mb = cutlass.max(cutlass.min(tile, num_tiles - 1), 0) // self.tnt
+        if cutlass.const_expr(self.row_blocks == 2):
+            mb = 2 * mb + cute.arch.thread_idx()[0] // 128
         if cutlass.const_expr(self.route_rows):
             w, t = self._route_vals(
                 mb, limits[mb] - mb * bm, lane, rowtok, tbp, a_gs, True
@@ -4598,7 +4679,8 @@ class GroupedGemm:
         acc_free,
         acc_ready,
         rowtok,
-        tbp=None,
+        tbp,
+        rank,
     ):
         """fused_out: the weight-major epilogue adding each tile row's output times its routing weight into its token's
         output row (``_fused_out``). Warp 0 loads the rows' weights, tokens and the expert's w_gs one tile ahead
@@ -4608,9 +4690,20 @@ class GroupedGemm:
         shared memory is the same as without fusion); the barrier after the accumulator load publishes them."""
         NT = self.nt
         bm = self.bm
+        # Each group reads half the accumulator. A single row block
+        # shares one routing buffer. Two blocks use one per group.
+        cols = self.cta_bm
+        row_start = (tidx // 128) * cols if cutlass.const_expr(self.wm2) else 0
+        if cutlass.const_expr(self.wm2):
+            tmem_base = tmem_base + row_start
+        tidx_local = tidx % 128 if cutlass.const_expr(self.wm2) else tidx
+        warp_local = warp % 4 if cutlass.const_expr(self.wm2) else warp
         lane = tidx % 32
         out_base = out.iterator.toint()
         fa = st.sScales.data_ptr().toint()
+        if cutlass.const_expr(self.row_blocks == 2):
+            fa = fa + 16 * row_start
+            warp = warp_local
         wv = cute.make_rmem_tensor((4,), Float32)
         tv = cute.make_rmem_tensor((4,), Uint32)
         gv = cute.make_rmem_tensor((1,), Float32)
@@ -4634,7 +4727,10 @@ class GroupedGemm:
         while tile < num_tiles:
             mb = tile // NT
             nb = tile % NT
-            if cutlass.const_expr(self.wpair):
+            if cutlass.const_expr(self.wm2):
+                mb = self.row_blocks * (tile // self.tnt)
+                nb = 2 * (tile % self.tnt) + rank
+            elif cutlass.const_expr(self.wpair):
                 mb = tile // self.tnt
                 nb = self.wslots * (tile % self.tnt)
             row_end = limits[mb]
@@ -4659,10 +4755,10 @@ class GroupedGemm:
                     tmem_load(
                         (tmem_base + buf * self.acc_cols if A > 1 else tmem_base)
                         + h * bm,
-                        bm,
+                        cols,
                         1,
                         self.ld_rep,
-                        tidx,
+                        tidx_local,
                     )
                 )
             bar_sync(0, self.epi_threads)
@@ -4684,26 +4780,37 @@ class GroupedGemm:
                     tbp,
                 )
             lim = row_end - mb * bm
+            if cutlass.const_expr(self.wm2):
+                lim = lim - row_start
             for h in cutlass.range_constexpr(self.wslots):
                 acc = accs[h]
-                colb = Int64(((nb + h) * 128 + warp * 32 + lane - (lane & 1)) * 2)
-                if lim >= bm:  # a full tile: no row checks
-                    self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, False)
+                colb = Int64(((nb + h) * 128 + warp_local * 32 + lane - (lane & 1)) * 2)
+                if lim >= cols:  # a full tile: no row checks
+                    self._fused_out(
+                        acc, fa, fa + 4 * bm, colb, lane, lim, False, row_start
+                    )
                 else:
-                    self._fused_out(acc, fa, fa + 4 * bm, colb, lane, lim, True)
+                    self._fused_out(
+                        acc, fa, fa + 4 * bm, colb, lane, lim, True, row_start
+                    )
             tile = nxt
             tile_idx += 1
 
     @cute.jit
-    def _fused_out(self, acc, sa, ta, colb, lane, lim, check: cutlass.Constexpr):
+    def _fused_out(
+        self, acc, sa, ta, colb, lane, lim, check: cutlass.Constexpr, row_start
+    ):
         """fused_out: add this thread's column of the tile's rows (``check``: rows t < lim only), times the rows' scaled
         routing weights (shared memory at ``sa``), into their tokens' output rows (row addresses at ``ta``; ``colb``:
         this lane pair's column offset in bytes). Lane pair (2j, 2j + 1) and row pair (t, t + 1): the even lane adds
         columns 2j, 2j + 1 of row t, the odd lane those of row t + 1, each with one ``red.global.add.noftz.bf16x2``
         (cute.arch.atomic_add on a bf16x2 vector; a scalar BF16 atomic add compiles to a CAS loop); each
         lane sends its partner the value it needs. Outputs: BF16 atomics in a varying order, not deterministic."""
+        if cutlass.const_expr(self.wm2 and self.row_blocks == 1):
+            sa = sa + 4 * row_start
+            ta = ta + 8 * row_start
         odd = lane & 1
-        for c in cutlass.range_constexpr(self.bm // 4):
+        for c in cutlass.range_constexpr(self.cta_bm // 4):
             s4 = ld_shared_v4(sa + 16 * c, Float32)
             for i in cutlass.range_constexpr(2):
                 t0 = 4 * c + 2 * i
@@ -4743,6 +4850,7 @@ class GroupedGemm:
         acc_free,
         acc_ready,
         osf,
+        rank,
     ):
         """Weight-major FC1. Adjacent warps own the two halves of a gated
         block. Exchange their maxima for eight tokens at a time. Each CTA
@@ -4750,25 +4858,35 @@ class GroupedGemm:
         bm, width = self.bm, self.out_cols
         lane = tidx % 32
         i, c = lane // 4, lane % 4
-        scratch = st.sSFO.data_ptr().toint()
+        cols = self.cta_bm
+        part = tidx // 128 if cutlass.const_expr(self.wm2) else 0
+        row_start = part * cols
+        if cutlass.const_expr(self.wm2):
+            warp = warp % 4
+        # Alternate two 128-byte peak buffers per warpgroup. The next
+        # exchange finishes all reads before this buffer is reused.
+        base_scratch = st.sSFO.data_ptr().toint() + 256 * part
         tile_idx = Int32(0)
         tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
-            mb, nb = tile // self.nt, tile % self.nt
+            mb, nb = self.row_blocks * (tile // self.tnt), tile % self.tnt
+            if cutlass.const_expr(self.wm2):
+                nb = 2 * nb + rank
             lim = limits[mb] - mb * bm
             buf = tile_idx % self.acc_stages
             bar_sync(0, self.epi_threads)
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // self.acc_stages) % 2)
-            col = tmem_base + buf * self.acc_cols
+            col = tmem_base + buf * self.acc_cols + row_start
             acc = [
-                tmem_ld_16x256b(col + ((32 * warp + 16 * j) << 16), bm // 8)
+                tmem_ld_16x256b(col + ((32 * warp + 16 * j) << 16), cols // 8)
                 for j in range(2)
             ]
             cute.arch.fence_view_async_tmem_load()
             bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
-            for r in cutlass.range_constexpr(bm // 8):
-                if 8 * r < lim:
+            for r in cutlass.range_constexpr(cols // 8):
+                if row_start + 8 * r < lim:
+                    scratch = base_scratch + 128 * (r % 2)
                     values = []
                     peaks = []
                     for t in cutlass.range_constexpr(2):
@@ -4809,9 +4927,17 @@ class GroupedGemm:
                         peaks.append(peak)
                         values.append(y)
                     if cutlass.const_expr(self.gated):
-                        bar_sync(0, self.epi_threads)
+                        if cutlass.const_expr(self.wm2):
+                            # The other warpgroup may have no rows. Use
+                            # separate, statically named barriers.
+                            if part == 0:
+                                bar_sync_cta(2, 128)
+                            else:
+                                bar_sync_cta(3, 128)
+                        else:
+                            bar_sync(0, self.epi_threads)
                     for t in cutlass.range_constexpr(2):
-                        row = 8 * r + 2 * c + t
+                        row = row_start + 8 * r + 2 * c + t
                         peak = peaks[t]
                         if cutlass.const_expr(self.gated):
                             peer = scratch + 4 * ((warp ^ 1) * 8 + c * 2 + t)
@@ -4839,11 +4965,10 @@ class GroupedGemm:
                         owner = (warp % 2 == 0) if self.gated else True
                         if (i == 0) & (row < lim) & owner:
                             block = start // 32
-                            offset = (Int64(mb) * (width // 128) + block // 4) * 512
-                            offset += 16 * (row % 32) + 4 * (row // 32) + block % 4
+                            atom = Int64(mb + row // 128) * (width // 128) + block // 4
+                            offset = atom * 512 + 16 * (row % 32)
+                            offset += 4 * ((row % 128) // 32) + block % 4
                             st_global(osf.toint() + offset, code, Uint8, 1)
-                    if cutlass.const_expr(self.gated):
-                        bar_sync(0, self.epi_threads)
             tile = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )
