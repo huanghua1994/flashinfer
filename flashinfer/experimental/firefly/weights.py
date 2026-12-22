@@ -508,6 +508,37 @@ def prepare_mxfp8_input(x: torch.Tensor):
     return q, sf.view(torch.float8_e4m3fn).reshape(m, h // 32)
 
 
+def mx_slice_k(k):
+    """Group 128-value slices across rows beyond the short weight pipeline's reach.
+
+    The deepest narrow tiles cover eleven K128 stages or five K256
+    stages. Shorter rows already fit in flight without remapping.
+    """
+    return k > 11 * 128
+
+
+def mx_weight_shape(e, n, k):
+    """Keep sliced values distinguishable from conventional packed rows."""
+    return (e, k // 128, n, 64) if mx_slice_k(k) else (e, n, k // 2)
+
+
+def _store_mx_values(dst, values, gate_up):
+    """Copy packed words directly into the final row order of each slice."""
+    if dst.ndim == 4:
+        values = values.unflatten(-1, (-1, 64)).transpose(1, 2)
+    dst = dst.view(torch.int64)
+    values = values.view(torch.int64)
+    if gate_up:
+        # Canonical up, gate halves become alternating groups of eight.
+        groups = values.shape[-2] // 16
+        up, gate = values.unflatten(-2, (2, groups, 8)).unbind(-4)
+        gate_dst, up_dst = dst.unflatten(-2, (groups, 2, 8)).unbind(-3)
+        gate_dst.copy_(gate)
+        up_dst.copy_(up)
+    else:
+        dst.copy_(values)
+
+
 def prepare_mxfp4_view(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
@@ -518,7 +549,12 @@ def prepare_mxfp4_view(
     activation=None,
     device=None,
 ) -> dict:
-    """Canonical BF16 weights to packed E2M1 and swizzled UE8M0, one scale per 32 values."""
+    """Pack E2M1 weights and swizzled UE8M0 scales, one per 32 values.
+
+    Both projections store one copy for all batch sizes. Long rows use
+    [E, K/128, N, 64] bytes so a K128 tile reads consecutive rows.
+    Short rows retain [E, N, K/2] bytes. Scale order is unchanged.
+    """
     from flashinfer import SfLayout, mxfp4_quantize
 
     from .activation import ReLU2, SwiGLU, as_activation
@@ -543,7 +579,7 @@ def prepare_mxfp4_view(
     def pack(source, gate_up):
         # Bound temporary memory independently of the total number of experts.
         _, rows, k = source.shape
-        q = torch.empty((e, rows, k // 2), device=device, dtype=torch.uint8)
+        q = torch.empty(mx_weight_shape(e, rows, k), device=device, dtype=torch.uint8)
         sf = torch.empty((e, rows, k // 32), device=device, dtype=torch.uint8)
         for first in range(0, e, 16):
             chunk = _mx_source(source[first : first + 16].to(device))
@@ -552,10 +588,9 @@ def prepare_mxfp4_view(
             )
             values = values.view(torch.uint8).reshape(-1, rows, k // 2)
             scales = scales.view(torch.uint8).reshape(-1, rows, k // 32)
+            _store_mx_values(q[first : first + 16], values, gate_up)
             if gate_up:
-                values = interleave_gate_up(swap_halves(values))
                 scales = interleave_gate_up(swap_halves(scales))
-            q[first : first + 16].copy_(values)
             sf[first : first + 16].copy_(_swizzle_bytes(scales))
         return q, sf
 

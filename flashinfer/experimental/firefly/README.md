@@ -25,7 +25,24 @@ Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
 | Routing and output | Both precomputed routing modes, local expert subsets, PDL, the same shape rules and both BF16 finalize modes as NVFP4 |
 | Unsupported | Per-token scales, swizzled input scales, checkpoint views, locality placement, split weights, fused shared experts, in-kernel routing and unfinalized output |
 
-Use `prepare_activations` for CUDA BF16 input. Paired 64-row gate/up
+Use `prepare_activations` for CUDA BF16 input.
+
+Each projection shares one packed weight tensor across batch sizes.
+For K > 1408 the values occupy `[E, K/128, N, 64]` bytes, with the same
+K slice of consecutive output rows adjacent. Shorter rows occupy
+`[E, N, K/2]` bytes. The scale layout is unchanged. Repack previously
+prepared long rows with `prepare_weights` before use. The backend checks
+the expected shape and rejects incompatible views.
+
+On 16-row tiles, if both projections can claim work even for tightly
+packed routes over a full expert set, the gate/up projection publishes
+the active expert count with the tile table. At 1.5 or more tiles per
+active expert, round-robin scheduling keeps nearby tiles of an expert
+together for weight reuse. The gate/up projection keeps claiming when
+its gather warps also clear the output for fused reduction. Each graph
+replay makes the decision from that replay's routes.
+
+Paired 64-row gate/up
 tiles gather FP8 from the input. Each CTA loads 32 rows and shares them
 with its partner. Scatter writes the packed scales and one 32-bit token
 index per padded route. It runs without PDL before the paired launch.
@@ -35,10 +52,15 @@ Single-CTA 64-row gate/up tiles use `padded_rows * H` bytes for copied
 FP8 rows.
 
 Long batches use the same packed scales and choose between indices
-and copied rows to limit repeated gathers. When the local scale volume
+and copied rows to limit repeated gathers. A weight-major pair splits
+the live rows. When scale rows fill whole 16-byte vectors, these pairs
+can gather over more column tiles before switching to copies.
+When the local scale volume
 is large enough and each scale row contains whole 16-byte groups, a
 separate pass uses the routed token indices to pack scales with
-contiguous stores. For copied input rows it
+contiguous stores. For indexed input the scatter then needs only one
+CTA per routing chunk. Each route thread publishes the row index,
+token and optional weight directly. For copied input rows the scale pass
 uses the fused output indices or temporarily holds the indices in the
 intermediate buffer before FC1. Independent reduction also reserves
 BF16 routed rows. The workspace
@@ -59,8 +81,9 @@ On gated batches with enough padding, a weight-major pair can pay for
 its scale exchange even with a shorter K loop. In that range the graph
 queues both the token-major single CTA and the weight-major pair. Both
 read the same token count and padded row count before touching the
-workspace. Only the pair runs if the route count is below three quarters
-of the padded count. Otherwise only the single CTA runs. This lets a
+workspace. The pair runs below 75% occupancy of the padded rows,
+or below 87.5% when there is at least one 128-row tile per expert on
+average. At the threshold and above, only the single CTA runs. This lets a
 graph replay change routing without transferring counts to the host.
 With a local subset of experts the padded count covers only that subset.
 In this range the graph queues just the token-major launch to avoid

@@ -268,19 +268,20 @@ def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
 
     Each CTA stages 128 weights and 64 activations per K128 step plus
     two scale atoms. A gated epilogue exchanges maxima between warps.
-    Allow four pipeline turns if at least one quarter of the first
-    row tile is idle on average. Check the actual padding on device
-    before using this shorter pipeline. Otherwise require five turns. Keep enough
-    output tiles to fill the grid. Atomic down stores need two
-    turns, plain stores can amortize the handshake in one turn.
+    Four pipeline turns suffice when the gate and up projections
+    together supply more than four spans of output. At the minimum
+    width, check the actual padding on device while the mean load
+    fits one row tile. Otherwise require five turns of K.
+    Atomic down stores need two turns. Plain stores can amortize
+    the handshake in one turn.
     """
     # Reserve 3 KiB for alignment, routing data and barriers.
     stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
     span = stages * 128
-    check_density = h < 5 * span
     gate_up = gated and h >= 4 * span and i >= 2 * span
+    check_density = h < 5 * span and i <= 2 * span
     if check_density:
-        gate_up = gate_up and routes <= 3 * (128 // 4) * experts
+        gate_up = gate_up and routes <= 128 * experts
     down = i >= (2 if fused else 1) * span
     return gate_up, down, gate_up and check_density
 

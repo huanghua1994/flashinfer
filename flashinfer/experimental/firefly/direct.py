@@ -30,6 +30,7 @@ from cutlass.cute.nvgpu import tcgen05, warp as nvwarp
 from cutlass.experimental import primitives as prims
 
 from .activation import as_activation
+from .weights import mx_slice_k
 from .gemm import (
     LOG2E,
     OPERAND_DESC,
@@ -108,6 +109,16 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
 
     def operand(x, rows_per_box, weight=False):
         cols = x.shape[-1]
+        if weight and gemm.sliced_w:
+            # One K128 box per stage, indexed by row, slice and expert.
+            return _encode(
+                x.data_ptr(),
+                [128, gemm.n, k // 128, gemm.E],
+                [64, 64 * gemm.n, gemm.n * k // 2],
+                [128, rows_per_box, 1, 1],
+                True,
+                unpack_fp4=True,
+            )
         if gemm.mx:
             # Packed weights use logical element coordinates and a packed
             # byte stride. The TMA places each group of 16 in 16 bytes.
@@ -165,6 +176,7 @@ class DirectGemm:
     """
 
     mx = False
+    sliced_w = False
 
     def __init__(
         self,
@@ -193,6 +205,7 @@ class DirectGemm:
             if x_quant or wsplit or not unit_a_gs or act != unit_out or compact_sf or input_weights_dtype is not None:
                 raise ValueError("MX direct requires ordinary block-scaled operands")
             self.mx = True
+            self.sliced_w = mx_slice_k(k)
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
         # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
         # of the split rows. The CTAs take the N tiles of the two halves in turn (blockIdx.y 2 j: tile j of the first
@@ -354,7 +367,11 @@ class DirectGemm:
             if cutlass.const_expr(part != "a"):
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
                 prims.cp_async_bulk_tensor_shared_cta_global(
-                    st.sW.data_ptr() + slot * self.w_bytes, desc, [kk // pack, w_row], bar
+                    st.sW.data_ptr() + slot * self.w_bytes, desc,
+                    [0, w_row % self.n, kk // 128, w_row // self.n]
+                    if cutlass.const_expr(self.sliced_w)
+                    else [kk // pack, w_row],
+                    bar,
                 )
                 prims.cp_async_bulk_tensor_shared_cta_global(
                     st.sWSF.data_ptr() + slot * self.sf_bytes,

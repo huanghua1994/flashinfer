@@ -603,7 +603,9 @@ class ScatterChunks:
     gate/up gathers from the original input by token or stages MXFP8 rows here. MX block scales are always
     packed here or by BlockScales using the token index of each routed row).
 
-    A CTA takes ``tokens_per_cta`` tokens of one chunk (two warps per token), issues all its global loads first (the
+    When both row data and scales are gathered later, one CTA handles
+    the chunk and each route thread writes its own indices and weight.
+    Otherwise a CTA takes ``tokens_per_cta`` tokens (two warps per token), issues all its global loads first (the
     tokens' block scales and row scales, the experts' totals and the chunk's offsets, the chunk's ids), scans the
     padded totals (threads e < E, ceil(E / 32) warps), ranks its routes among the chunk's earlier routes of the same
     expert, writes ``inverse`` and the tile metadata (tiles b, b + grid, ...; last warp, warp reductions; with ``pairs``
@@ -620,6 +622,7 @@ class ScatterChunks:
     mx = False
     mx_gather = False
     block_scales = False
+    index_only = False
 
     def __init__(
         self,
@@ -645,6 +648,7 @@ class ScatterChunks:
         if mx:
             self.mx = True
             self.mx_gather = mx_gather
+            self.index_only = mx_gather and block_scales
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
@@ -675,17 +679,22 @@ class ScatterChunks:
         # 128 rows
         assert pad_m in (128, 256)
         self.pad_m = pad_m
-        # tokens_per_cta: a CTA takes 1 / sub of a chunk (sub = chunk / topk / tokens_per_cta) and repeats the
-        # chunk's scan; it needs >= 128 threads for the experts and the chunk's ids
+        # Row copies split a chunk over sub CTAs, each repeating its scan.
+        # With indexed activations and a separate scale pass the
+        # route owner can publish the complete record. Scan the chunk
+        # once, keeping two warps for the tile and pair tables.
+        if self.index_only:
+            tokens_per_cta = chunk // topk
         self.tpc = tokens_per_cta
         self.sub = chunk // topk // tokens_per_cta
-        assert self.sub * tokens_per_cta * topk == chunk and 64 * tokens_per_cta >= max(
-            chunk, num_experts
-        ), (
-            f"tokens_per_cta {tokens_per_cta}: must divide the chunk's {chunk // topk} tokens, 64 threads each >= "
-            f"max(chunk {chunk}, E {num_experts})"
+        needed = max(chunk, num_experts)
+        self.threads = (
+            32 * max(2, (needed + 31) // 32) if self.index_only else 64 * self.tpc
         )
-        self.threads = 64 * self.tpc
+        assert self.sub * tokens_per_cta * topk == chunk and self.threads >= needed, (
+            f"tokens_per_cta {tokens_per_cta} must divide the chunk's {chunk // topk} tokens "
+            f"with at least {needed} threads per CTA"
+        )
         # fused (the fused finalize): store each row's token and routing weight (w_ptr [tokens, topk] -> rtok_ptr,
         # rwt_ptr) for the token-major down GEMM's adds; the output (y_ptr, unused here) is zeroed by the gate/up
         # (GroupedGemm zero_rows), off this kernel's serial pass. Thread tp < topk of a token's warp pair loads the
@@ -695,7 +704,7 @@ class ScatterChunks:
         self.fused = fused
         # warp_rank (see the class docstring): the per-warp route counts per expert of the chunk's warps but the last
         # (whose counts no route reads) in shared memory; else the chunk's ids
-        self.warp_rank = tokens_per_cta * topk >= 32
+        self.warp_rank = self.index_only or tokens_per_cta * topk >= 32
         self.cnt_n = ((chunk + 31) // 32 - 1) * num_experts if self.warp_rank else 0
         self.ids_n = 0 if self.warp_rank else chunk
 
@@ -843,7 +852,11 @@ class ScatterChunks:
             mx=self.mx,
         )
         wv = Float32(0.0)
-        if cutlass.const_expr(self.fused):
+        if cutlass.const_expr(self.index_only and self.fused):
+            weight = ld_u32(
+                w_ptr.toint() + Int64(cutlass.min(first + t, routes - 1)) * 4
+            )
+        elif cutlass.const_expr(self.fused):
             if tp < T:
                 wv = cute.arch.load(
                     cute.make_ptr(
@@ -980,7 +993,16 @@ class ScatterChunks:
                         mv < E, start_s[cutlass.min(mv, E - 1)] + wrank, Int32(-1)
                     )
                 )
-                rows_s[t - lo] = wrow
+                if cutlass.const_expr(self.index_only):
+                    if wrow >= 0:
+                        offset = Int64(wrow) * 4
+                        src = Uint32((first + t) // T)
+                        st_u32(q_ptr.toint() + offset, src)
+                        if cutlass.const_expr(self.fused):
+                            st_u32(rtok_ptr.toint() + offset, src)
+                            st_u32(rwt_ptr.toint() + offset, weight)
+                else:
+                    rows_s[t - lo] = wrow
                 inv[first + t] = wrow
         else:
             # route part * RPC + t (t < RPC): a loop over the chunk's ids
@@ -1060,6 +1082,8 @@ class ScatterChunks:
                         )[0] = pbase_s[owner] + 2 * q
                     q += nb
 
+        if cutlass.const_expr(self.index_only):
+            return
         cute.arch.barrier()  # rows_s
 
         # ---- copies of the token to its routed rows (row-major scales [rows, K / 16])

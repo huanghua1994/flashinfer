@@ -138,7 +138,7 @@ from .schedule import (
     two_cta_down,
     weight_evict,
 )
-from .weights import check_weights, view_weights
+from .weights import check_weights, mx_weight_shape, view_weights
 from . import locality, schedule_die
 from . import schedule_sm107 as rubin
 
@@ -405,6 +405,7 @@ class _Choices(NamedTuple):
     place: int  # the gate/up places its tiles (GroupedGemm place_tiles): 0 no (the Scatter), 1 no Scatter, 2 early
     ns: bool  # no Scatter (place 1)
     sf_gather: int  # the gate/up's activation block scales (GroupedGemm x_sf_gather)
+    count_active: bool = False  # publish nonempty experts for the down GEMM
 
 
 class _GemmSpec(NamedTuple):
@@ -640,6 +641,7 @@ class CuteMoE:
         self.sf_dtype = cutlass.Float8E8M0FNU if mx else FP8
         self.x_pack = 1 if mx else 2
         self.sf_vec = 32 if mx else 16
+        self.mx_vector_scales = mx and hidden_size % (16 * self.sf_vec) == 0
         if mx:
             _require(not per_token_scale, "MXFP8 has no row scales")
             _require(
@@ -807,9 +809,14 @@ class CuteMoE:
                 short, overlap = mx_relu_tiles(m, T, H, self.E_total, self.sm_bytes)
                 if long and short:
                     long, bm = False, 64
-            # K128 is one unpacked weight box. Stage two at once for
-            # short ReLU tiles unless a second FC1 CTA can hide latency.
+            # Thin gathers benefit from a deeper pipeline beyond one
+            # turn of 16 activation rows, 128 weight rows and two scale
+            # atoms per K128 stage. Shorter ReLU tiles batch two boxes.
             bk = 128 if long or self.gated else 256
+            if bm == 16 and not self.gated:
+                stages = (self.cta_smem - 3072) // ((bm + 128) * 128 + 2 * 512)
+                if min(H, self.I) > stages * 128:
+                    bk = 128
             gu = Tiles(256 if long else 128, 128 if bm == 64 and overlap else bk, 2)
             down = Tiles(128, bk if self.I % bk == 0 else 128, 2)
             s = Schedule(False, bm, gu, down, False, not long)
@@ -903,12 +910,14 @@ class CuteMoE:
         pad = 2 * bm if (two and not tbl) or mx_wide else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
+        # Weight-major pairs split the input rows across CTAs. Allow
+        # twice as many gathers when scale rows fill whole vectors
+        # and the packed weight stride spans whole promotion units.
+        passes = 32 if wm_gu and self.mx_vector_scales else 16
         g.update(
             bm=bm,
             long=long,
-            # Short weight pairs gather 32 rows per CTA. On long tiles
-            # stage FP8 once beyond sixteen passes over the input.
-            gather_input=(not self.mx or cdiv(N1, s.gate_up.block_n) <= 16)
+            gather_input=(not self.mx or cdiv(N1, s.gate_up.block_n) <= passes)
             if long
             else wm_gu,
             two=two,
@@ -985,7 +994,7 @@ class CuteMoE:
             sfm = 3 if long else sf_gather_mode(m, bm, H)
         k2 = self.I  # the intermediate's width (the down GEMM's K)
         sz.update(
-            count=4,
+            count=8 if self.mx and bm == 16 else 4,
             experts=tiles * 4,
             limits=tiles * 4,
             tbase=tiles * 4,
@@ -1350,8 +1359,27 @@ class CuteMoE:
                 dn_claim = 0
             # The gather warps bring each token's exponent bytes with the data.
             ns = bm <= 32
+            # Count active experts only when both projections have enough
+            # work to claim even with fully packed tiles. Each expert can
+            # receive at most one route from each token.
+            count_active = (
+                bm == 16
+                and self.E_total == E
+                and g["mb"] > bm
+                and gu_claim > 0
+                and dn_claim > 0
+                and routes // bm * (N1 // 128) >= gu_claim
+                and routes // bm * (H // 128) >= dn_claim
+            )
             return _Choices(
-                pdl, not long, gu_claim, dn_claim, int(ns), ns, 2 if ns else 0
+                pdl,
+                not long,
+                gu_claim,
+                dn_claim,
+                int(ns),
+                ns,
+                2 if ns else 0,
+                count_active,
             )
         # short batches: SelectExperts ranks each route within its expert (atomics on ecount, zero on entry); the
         # Scatter (block_m 64) or the gate/up through eroute (block_m <= 32) turns ranks into rows; ReduceRoutes, or
@@ -1424,7 +1452,7 @@ class CuteMoE:
         pl.rows = rows
         k2 = self.I  # the intermediate's width (the down GEMM's K)
         v = SimpleNamespace(
-            count=ws.view("count", (1,), i32),
+            count=ws.view("count", (2 if c.count_active else 1,), i32),
             experts=ws.view("experts", (tiles,), i32),
             limits=ws.view("limits", (tiles,), i32),
             inverse=ws.view("inverse", (g["routes"],), i32),
@@ -1523,9 +1551,8 @@ class CuteMoE:
         # sector. A coalesced pass pays for its launch at about 4 MiB
         # of local scales and needs full 16-byte groups in every row.
         block_scales = g["w256"] or (
-            self.mx
+            self.mx_vector_scales
             and long
-            and H % (16 * self.sf_vec) == 0
             and m * T * E * (H // self.sf_vec) >= (4 << 20) * self.E_total
         )
         # The intermediate is unused until FC1. Borrow its prefix for
@@ -1723,6 +1750,7 @@ class CuteMoE:
                 mx=True,
                 acc_stages=1 if long else 2,
                 density_topk=T if g["check_density"] else 0,
+                count_active=c.count_active,
             )
             if g["wm_gu"]:
                 gu = gu._replace(block_n=128, block_k=128)
@@ -1890,6 +1918,7 @@ class CuteMoE:
                 pair_table=dp,
                 skip_empty=two_rows and not dp and not g["mx_wide"],
                 claim_tiles=c.dn_claim,
+                count_active=c.count_active,
                 evict_weights=not dp and not wm2 and weight_evict("DN", m),
                 l2_tiles=down_l2_tiles(m, H, k2) if not (long or wm2) else 0,
                 acc_stages=acc,
@@ -2313,9 +2342,12 @@ class CuteMoE:
             )
             if key not in self._wok:
                 for name, n, k in (("w1", self.N1, self.H), ("w2", self.H, self.I)):
-                    for field, div in ((name, 2), (name + "_sf", 32)):
+                    for field, shape in (
+                        (name, mx_weight_shape(self.E, n, k)),
+                        (name + "_sf", (self.E, n, k // 32)),
+                    ):
                         t = weights[field]
-                        _check_tensor(field, t, (self.E, n, k // div), (torch.uint8,))
+                        _check_tensor(field, t, shape, (torch.uint8,))
                         _require(
                             t.device == self.dev
                             and t.is_contiguous()
