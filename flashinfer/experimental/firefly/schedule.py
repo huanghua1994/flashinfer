@@ -214,6 +214,21 @@ def mx_promote_weights(m, topk, experts, local_experts, n, k, sms):
     return active * n * k / 2 >= sms * (2 * 1024**2)
 
 
+def mx_trim_down(m, topk, experts, h, k, stages, sms):
+    """Clip padded activations when a short down tile is bandwidth bound.
+
+    Allow three pipeline turns to amortize the extra TMA addressing.
+    Even densely packed routes should cover four waves, so the first
+    and last waves account for at most half the work. Expect at least
+    half of the rows to be padding under independent uniform routing.
+    """
+    routes = m * topk
+    if k < 3 * stages * 128 or cdiv(routes, 16) * (h // 128) < 4 * sms:
+        return False
+    active = experts * (1 - (1 - topk / experts) ** m)
+    return routes <= 8 * active
+
+
 def mx_relu_tiles(m, topk, k, experts, sm_bytes):
     """Return whether to extend the 64-row path and share an SM on FC1.
 
@@ -263,6 +278,12 @@ def mx_long_pdl(k, fused, capacity):
     return fused or k <= 2 * stages * 128
 
 
+def _mx_pair_span(capacity):
+    # Reserve 3 KiB for alignment, routing data and barriers.
+    stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
+    return stages * 128
+
+
 def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
     """Select weight-major pairs independently for the two MX projections.
 
@@ -275,15 +296,44 @@ def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
     Atomic down stores need two turns. Plain stores can amortize
     the handshake in one turn.
     """
-    # Reserve 3 KiB for alignment, routing data and barriers.
-    stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
-    span = stages * 128
+    span = _mx_pair_span(capacity)
     gate_up = gated and h >= 4 * span and i >= 2 * span
     check_density = h < 5 * span and i <= 2 * span
     if check_density:
         gate_up = gate_up and routes <= 128 * experts
     down = i >= (2 if fused else 1) * span
     return gate_up, down, gate_up and check_density
+
+
+def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up):
+    """Consider both row widths where extra launches are small relative to a GEMM.
+
+    Require enough waves to amortize the extra dispatches. With a
+    token-major gate/up, the narrow down projection already needs a
+    long K loop, so allow half as many waves as for two weight-major
+    projections. The scan packs a 16-bit tile count and a
+    signed high half counting experts with an odd number of tiles.
+    """
+    routes = m * topk
+    if experts >= 32768 or routes + 127 * experts > 65535 * 128:
+        return False
+    width = min(h, 2 * i) if weight_major_up else h
+    waves = 24 if weight_major_up else 12
+    if cdiv(routes, 256) * (width // 256) < waves * (sms // 2):
+        return False
+    if weight_major_up:
+        # At seven full tiles per expert, even an extra tile per
+        # expert cannot reduce the density below seven eighths.
+        return 128 * experts <= routes < 7 * 128 * experts
+    # Below the static pairing threshold, let the actual number of
+    # unmatched row blocks decide. Require two full pipeline turns
+    # in the down projection to pay for the extra launches.
+    return (
+        i >= 2 * _mx_pair_span(capacity)
+        and routes < 192 * experts
+        and padded_rows(m, topk, experts, 256)
+        <= 1.10 * padded_rows(m, topk, experts, 128)
+    )
 
 
 def mx_wide_rows(m, topk, experts):

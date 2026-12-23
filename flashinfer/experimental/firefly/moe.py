@@ -2,8 +2,9 @@
 
 With ``mx=True, per_token_scale=False``, the input is linear MXFP8 and both
 projections use MXFP4 weights. FC1 requantizes to MXFP8. Small batches can
-use the direct path when both projections fit one wave. RouteInput stages
-the FP8 rows, their block scales and routing weights. The grouped path
+use the direct path when both projections fit one wave. For H <= 8192 the
+gate/up reads FP8 rows, block scales and routing weights directly.
+For wider inputs RouteInput stages them. The grouped path
 gathers small tiles directly. Paired 64-row tiles and long batches can
 gather FP8 by token with block scales staged for TMA. MX uses ordinary
 weights throughout.
@@ -132,7 +133,9 @@ from .schedule import (
     mx_promote_weights,
     mx_relu_pairs,
     mx_relu_tiles,
+    mx_trim_down,
     mx_weight_pairs,
+    mx_check_rows,
     mx_wide_rows,
     select_schedule,
     sf_gather_mode,
@@ -909,6 +912,18 @@ class CuteMoE:
         # early trigger and FC2's launch use the same pair decision.
         if long and not self.fused_finalize and not (dpair or wm_dn or down_w256):
             wm_dn = two_cta_down(m, T, H, self.I, E, mx=self.mx)
+        # Both projections consume the row table chosen by scatter.
+        # A token-major gate/up uses one CTA per 128 rows, pairing the
+        # CTAs only when the down projection also consumes 256 rows.
+        check_rows = (
+            self.mx
+            and long
+            and wm_dn
+            and not (two or dpair or check_density)
+            and self.E_total == E
+            and (wm_gu or (not self.gated and not self.fused_finalize))
+            and mx_check_rows(m, T, E, H, self.I, self.sms, self.cta_smem, wm_gu)
+        )
         pad = 2 * bm if (two and not tbl) or mx_wide else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
@@ -936,6 +951,7 @@ class CuteMoE:
             wm_dn=wm_dn,
             wm_gu=wm_gu,
             check_density=check_density,
+            check_rows=check_rows,
             mx_wide=mx_wide,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -996,7 +1012,7 @@ class CuteMoE:
             sfm = 3 if long else sf_gather_mode(m, bm, H)
         k2 = self.I  # the intermediate's width (the down GEMM's K)
         sz.update(
-            count=8 if self.mx and bm == 16 else 4,
+            count=8 if self.mx and (bm == 16 or g["check_rows"]) else 4,
             experts=tiles * 4,
             limits=tiles * 4,
             tbase=tiles * 4,
@@ -1158,10 +1174,10 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # NVFP4 at H <= 8192: the gate/up reads the caller's row itself (at most two 16-byte FP4 loads and one 4-byte scale
-        # load per thread of its 128) and converts the routing weights, with either intermediate; RouteInput's copy
-        # and scale expansion are skipped.
-        inline = not self.mx and H <= 8192
+        # The gate/up CTA can read a whole row while streaming weights.
+        # Up to this width each thread loads at most four activation
+        # vectors and one scale word, including the wider MX operands.
+        inline = H <= 8192
         if not inline:
             # RouteInput waits before triggering gate/up, which can then
             # prefetch weights using the caller's ids before its own wait.
@@ -1321,7 +1337,6 @@ class CuteMoE:
         The gate/up epilogue quantizes its SwiGLU output with a unit second-level scale (block scales only, as
         FlashInfer prims_ts; GroupedGemm act); the down GEMM then neither loads nor multiplies row scales (unit_a_gs)."""
         c = self._grouped_choices(b)
-        gu, dn = self._gate_up_spec(b, c), self._down_spec(b, c)
         v = self._grouped_views(pl, b, c)
         self._queue_routing(pl, b, c, v)
         if b.g["check_density"]:
@@ -1331,8 +1346,22 @@ class CuteMoE:
             dense = b._replace(g=dict(b.g, wm_gu=False))
             alt = self._gate_up_spec(dense, c)
             self._queue_gate_up(pl, b, c, v, alt)
-        self._queue_gate_up(pl, b, c, v, gu)
-        self._queue_down(pl, b, c, v, dn)
+        branches = (b,)
+        if b.g["check_rows"]:
+            # The grid that does not match the scatter's choice exits
+            # before touching any outputs or clearing routing counters.
+            branches = tuple(
+                b._replace(
+                    g=dict(
+                        b.g, mx_wide=wide, two_rows=wide, two=wide and not b.g["wm_gu"]
+                    )
+                )
+                for wide in (False, True)
+            )
+        for up in branches:
+            self._queue_gate_up(pl, up, c, v, self._gate_up_spec(up, c))
+        for down in branches:
+            self._queue_down(pl, down, c, v, self._down_spec(down, c))
 
     def _grouped_choices(self, b):
         """The grouped paths' launch choices for a batch (``_Choices``): tile claiming, the gate/up's tile placement,
@@ -1463,7 +1492,9 @@ class CuteMoE:
         pl.rows = rows
         k2 = self.I  # the intermediate's width (the down GEMM's K)
         v = SimpleNamespace(
-            count=ws.view("count", (2 if c.count_active else 1,), i32),
+            count=ws.view(
+                "count", (2 if c.count_active or g["check_rows"] else 1,), i32
+            ),
             experts=ws.view("experts", (tiles,), i32),
             limits=ws.view("limits", (tiles,), i32),
             inverse=ws.view("inverse", (g["routes"],), i32),
@@ -1558,13 +1589,14 @@ class CuteMoE:
         if long and not atomic_offsets(m, long):
             op = ScanCounts(E, pair_experts=self.mx)
             self._add(pl, op, [_ptr(v.partial, I32), I32(g["chunks"])], stream)
-        # Each four-byte packed scale store touches its own 32-byte
-        # sector. A coalesced pass pays for its launch at about 4 MiB
-        # of local scales and needs full 16-byte groups in every row.
+        # Each scattered scale word touches its own 32-byte sector.
+        # With indexed input the coalesced pass also removes the row-copy
+        # warps from scatter, so it pays off at half the local volume.
+        min_scales = (2 if g["gather_input"] else 4) << 20
         block_scales = g["w256"] or (
             self.mx_vector_scales
             and long
-            and m * T * E * (H // self.sf_vec) >= (4 << 20) * self.E_total
+            and m * T * E * (H // self.sf_vec) >= min_scales * self.E_total
         )
         # The intermediate is unused until FC1. Borrow its prefix for
         # row indices when neither gather nor fused output keeps them.
@@ -1594,6 +1626,8 @@ class CuteMoE:
                 mx_gather=self.mx and g["gather_input"],
                 block_scales=block_scales,
                 totals_first=atomic_offsets(m, long),
+                check_rows=g["check_rows"],
+                token_major_up=not g["wm_gu"],
                 mx=self.mx,
             )
         else:
@@ -1761,6 +1795,7 @@ class CuteMoE:
                 mx=True,
                 acc_stages=1 if long else 2,
                 density_topk=T if g["check_density"] else 0,
+                check_rows=g["check_rows"],
                 count_active=c.count_active,
             )
             if g["wm_gu"]:
@@ -1919,6 +1954,7 @@ class CuteMoE:
             kw = dict(
                 mx=True,
                 mx_wide=g["mx_wide"],
+                check_rows=g["check_rows"],
                 launch_pdl=pdl and not wm2,
                 unit_a_gs=not fused,
                 fused_out=fused,
@@ -1938,7 +1974,30 @@ class CuteMoE:
                 kw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, H, k2, self.sms
                 )
+            # Reuse one activation tile across two column pairs while
+            # the average load fits three quarters of a row block. At
+            # higher density, keep the deeper two-accumulator pipeline.
+            if (
+                long
+                and self.gated
+                and not fused
+                and g["wm_gu"]
+                and wm2
+                and not (two_rows or g["check_density"])
+                and self.E_total == E
+                and H % 512 == 0
+                and 4 * m * T <= 3 * bm * E
+            ):
+                acc = kw["acc_stages"] = 1
+                kw["mx_pair_columns"] = True
             dn = self._mx_stages(H, k2, bm, dn, False, kw)
+            if (
+                bm == 16
+                and dn.block_k == 128
+                and self.E_total == E
+                and mx_trim_down(m, T, E, H, k2, dn.stages, self.sms)
+            ):
+                kw["trim_x"] = True
             # If K fits in the 128-column pipeline, favor fewer activation
             # loads and wider bulk reductions over a second accumulator.
             if tm and not dp and k2 <= dn.stages * dn.block_k:
@@ -2196,7 +2255,8 @@ class CuteMoE:
                 clr=v.ecount if fused else None,
                 tb=v.tbase if er else None,
             )
-        if fused:
+        # With complementary grids, reduce once after the second one.
+        if fused or (g["check_rows"] and not g["mx_wide"]):
             return
         rblock, rwarps, rvec = reduce_shape(m, H)
         # (a skipped route has inverse -1, the zero row in front of routed, and weight 0)

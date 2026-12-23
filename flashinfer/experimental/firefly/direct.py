@@ -8,7 +8,7 @@ One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
 issues the scale copies and MMAs. All four warps read the result from TMEM
 and run the epilogue. Only the first column of the 128 x 16 accumulator is used.
 
-When RouteInput runs first (MX or H > 8192), and always in down, warp 1 issues
+When RouteInput runs first (H > 8192), and always in down, warp 1 issues
 the first S stages of weights before the PDL wait. Otherwise gate/up also
 handles routing: it waits before reading ids, then loads a single input row
 with all four warps while the weight transfers are in flight. Each ready
@@ -202,14 +202,7 @@ class DirectGemm:
         mx=False,
     ):
         if mx:
-            if (
-                x_quant
-                or wsplit
-                or not unit_a_gs
-                or act != unit_out
-                or compact_sf
-                or input_weights_dtype is not None
-            ):
+            if x_quant or wsplit or not unit_a_gs or act != unit_out or compact_sf:
                 raise ValueError("MX direct requires ordinary block-scaled operands")
             self.mx = True
             self.sliced_w = mx_slice_k(k)
@@ -275,6 +268,11 @@ class DirectGemm:
         a_transfer = self.a_bytes + (512 if compact_sf else self.sf_bytes)
         self.input_weights_dtype = input_weights_dtype
         self.inline_input = input_weights_dtype is not None
+        # Both formats store 128 activation bytes per K tile. Each group of
+        # four scales occupies the first word of a 16-byte shared row.
+        self.input_bytes = self.kt * 128
+        self.input_scales = k // (32 if mx else 16)
+        self.inline_sf_step = 16 if mx else 64
         self.zero_output = zero_output
         if self.inline_input:
             assert act and not x_quant and trigger_late and k <= 8192
@@ -306,8 +304,10 @@ class DirectGemm:
         S = self.stages
         # A is a single row when read directly. Include the unused part of the
         # last 16-row MMA and 512-byte scale copy in the allocation.
-        a_size = self.k // 2 + 2048 if self.inline_input else S * self.a_bytes
-        sf_size = self.k // 4 + 512 if self.inline_input else S * self.a_sf_bytes
+        a_size = self.input_bytes + 2048 if self.inline_input else S * self.a_bytes
+        sf_size = (
+            self.input_scales * 4 + 512 if self.inline_input else S * self.a_sf_bytes
+        )
 
         @cute.struct
         class Storage:
@@ -535,7 +535,11 @@ class DirectGemm:
                     Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
                 )
                 # Inline gate/up keeps every K tile in shared memory, independent of the W ring.
-                sf_offset = ki * 64 if self.inline_input else slot * self.a_sf_bytes
+                sf_offset = (
+                    ki * self.inline_sf_step
+                    if self.inline_input
+                    else slot * self.a_sf_bytes
+                )
                 a_offset = ki * 128 if self.inline_input else slot * self.a_bytes
                 asf_desc = Int64(((sASF + sf_offset) >> 4) & 0x3FFF) | SCALE_DESC
                 offs = [
@@ -721,30 +725,30 @@ class DirectGemm:
 
     @cute.jit
     def _read_input(self, st, q_in, sf_in, row, tidx):
-        """Read one FP4 row and its linear block scales directly from the caller."""
-        k = self.k
+        """Read one activation row and its linear block scales from the caller."""
+        row_bytes, sf_bytes = self.input_bytes, self.input_scales
         a = st.sA.data_ptr().toint()
         sf = st.sASF.data_ptr().toint()
         # The MMA uses 16 rows and tcgen05.cp reads 512 bytes. Only the
         # first row is consumed. Clear the padding beyond the last K tile.
         for j in cutlass.range_constexpr(4):
             cute.arch.store(
-                smem_ptr(Uint32, a + k // 2 + tidx * 4 + j * 512, 4), Uint32(0)
+                smem_ptr(Uint32, a + row_bytes + tidx * 4 + j * 512, 4), Uint32(0)
             )
-        cute.arch.store(smem_ptr(Uint32, sf + k // 4 + tidx * 4, 4), Uint32(0))
-        for j in cutlass.range_constexpr((k // 32 + 127) // 128):
+        cute.arch.store(smem_ptr(Uint32, sf + sf_bytes * 4 + tidx * 4, 4), Uint32(0))
+        for j in cutlass.range_constexpr((row_bytes // 16 + 127) // 128):
             i = tidx + j * 128
-            if i < k // 32:
-                v = ld_v4(q_in.toint() + Int64(row) * (k // 2) + i * 16)
+            if i < row_bytes // 16:
+                v = ld_v4(q_in.toint() + Int64(row) * row_bytes + i * 16)
                 # K tile j (128 bytes) at j * 128 with its 16-byte chunks XORed by j % 8 (the 128-byte swizzle of
                 # row j % 8): the descriptor at ki * 128 reads tile ki as row 0; the later tiles in rows 1-15 feed
                 # only unused columns.
                 t = i ^ ((i >> 3) & 7)
                 cute.arch.store(smem_ptr(Uint32, a + t * 16, 16), v)
-        if tidx < k // 64:
-            # Group g (64 K, four E4M3 scales) at g * 16, the rest zero: the copy at (4 ki + kc) * 16 reads it as
-            # row 0.
-            val = ld_u32(sf_in.toint() + Int64(row) * (k // 16) + 4 * tidx)
+        if tidx < sf_bytes // 4:
+            # One group per MX K tile, four per NVFP4 tile. Each scale
+            # copy starts at a group boundary and consumes only row zero.
+            val = ld_u32(sf_in.toint() + Int64(row) * sf_bytes + 4 * tidx)
             r = cute.make_rmem_tensor((4,), Uint32)
             r.fill(0)
             r[0] = val

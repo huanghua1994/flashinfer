@@ -623,6 +623,7 @@ class ScatterChunks:
     mx_gather = False
     block_scales = False
     index_only = False
+    check_rows = False
 
     def __init__(
         self,
@@ -641,7 +642,13 @@ class ScatterChunks:
         mx=False,
         block_scales=False,
         mx_gather=False,
+        check_rows=False,
+        token_major_up=False,
     ):
+        if check_rows:
+            assert mx and not pairs
+            self.check_rows = True
+            self.token_major_up = token_major_up
         # block_scales: BlockScales writes the block scales (in the 128x4 layout, after this kernel), so this kernel
         # does not copy them (the gate/up as weight-major CTA pairs, GroupedGemm w256)
         self.block_scales = block_scales
@@ -883,13 +890,19 @@ class ScatterChunks:
 
         # ---- placement, part 1: scan of the padded totals over the experts (thread e < E in warps 0 .. NWE - 1)
         NWE = (E + 31) // 32
-        PM = self.pad_m
+        PM = BM if self.check_rows else self.pad_m
         pad = (tot + PM - 1) // PM * PM
         if cutlass.const_expr(E % 32 != 0):
             pad = Int32(
                 cutlass.select_(t < E, pad, Int32(0))
             )  # threads past E in the last expert warp
         v = pad
+        if cutlass.const_expr(self.check_rows):
+            # Count 128-row tiles and odd tails in one prefix sum.
+            # mx_check_rows bounds both fields so no carry crosses them.
+            ntiles = pad // BM
+            odd = ntiles & 1
+            v = ntiles + (odd << 16)
         for d in cutlass.range_constexpr(5):
             u = cute.arch.shuffle_sync_up(v, offset=1 << d)
             v = v + Int32(cutlass.select_(lane >= (1 << d), u, Int32(0)))
@@ -938,10 +951,37 @@ class ScatterChunks:
         total = ws[0]
         for j in cutlass.range_constexpr(1, NWE):
             total = total + ws[j]
+        if cutlass.const_expr(self.check_rows):
+            blocks = total & 65535
+            singles = total >> 16
+            # The token-major gate/up processes the empty halves in
+            # full. Limit this extra work to one tile in thirty-two.
+            wide = 32 * singles <= blocks
+            if cutlass.const_expr(not self.token_major_up):
+                # Weight-major pairs trim the MMA to live rows. Charge
+                # half a tile per unmatched block. Keep a wide plan
+                # if half the blocks still pair. To widen a narrow
+                # plan, require two thirds and leave another eighth
+                # for single-buffer writeback.
+                prefer_wide = self.pad_m == 2 * BM
+                budget = BM if prefer_wide else 7 * BM // 8
+                divisor = 2 if prefer_wide else 3
+                wide = (divisor * singles <= blocks) & (
+                    routes + (BM // 2) * singles <= budget * blocks
+                )
+            if cutlass.const_expr(self.pad_m == BM):
+                # Stay within the original workspace, even on replay.
+                capacity = (routes + (BM - 1) * (E + 1)) // BM
+                wide = wide & (blocks + singles <= capacity)
+            pad = pad + Int32(cutlass.select_(wide, odd * BM, Int32(0)))
+            total = (blocks + Int32(cutlass.select_(wide, singles, Int32(0)))) * BM
         if t < E:
             end = v
             for j in cutlass.range_constexpr(NWE - 1):
                 end = end + Int32(cutlass.select_(warp >= j + 1, ws[j], Int32(0)))
+            if cutlass.const_expr(self.check_rows):
+                extra = Int32(cutlass.select_(wide, end >> 16, Int32(0)))
+                end = ((end & 65535) + extra) * BM
             end_s[t] = end
             lim_s[t] = end - pad + tot
             start_s[t] = end - pad + off
@@ -951,6 +991,11 @@ class ScatterChunks:
                     cute.make_ptr(Int32, count_ptr.toint(), GMEM, assumed_align=4),
                     cute.make_layout(1),
                 )[0] = total
+                if cutlass.const_expr(self.check_rows):
+                    cute.make_tensor(
+                        cute.make_ptr(Int32, count_ptr.toint(), GMEM, assumed_align=4),
+                        cute.make_layout(2),
+                    )[1] = Int32(wide)
         totalp = Int32(0)
         if cutlass.const_expr(self.pairs):
             pend_s = st.pend.get_tensor(cute.make_layout(E))
