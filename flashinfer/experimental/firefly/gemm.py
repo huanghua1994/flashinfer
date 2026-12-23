@@ -668,10 +668,10 @@ class GroupedGemm:
             be padded to 256 per expert (pair tile p: the 128-row blocks 2 p and 2 p + 1;
             ``ScatterChunks(pad_m=256)``). Token-major without act (the long batches' down GEMM, bn 256): the same
             MMAs over the pair tiles of ``pair_table``. Weight-major (``wm2``, both MX projections or
-            unfused NVFP4 down, bm 128, bn 128, n % 256 == 0): MMAs of 256 weight rows x bm tokens; pair tile q covers row block
+            unfused NVFP4 down, bm 128 or 64 for narrow MX pairs, bn 128, n % 256 == 0): MMAs of 256 weight rows x bm tokens; pair tile q covers row block
             q // (n / 256) and N tiles 2 (q % (n / 256)) + rank; each CTA loads its 128 weight rows, half of the bm
             tokens and the activation scales of all bm, and stores its 128 weight rows' outputs for the bm tokens.
-            Weight-major with act (``w256``: the long batches' gated gate/up, bm 128, bn 128, K 256, x_gather, rows
+            NVFP4 weight-major with act (``w256``: the long batches' gated gate/up, bm 128, bn 128, K 256, x_gather, rows
             padded to 256 per expert as for the token-major pairs, or to 128 over ``pair_table``: blocks b0 and
             b0 + 1): MMAs of 256 weight rows x N tokens, N the live rows
             of pair tile q's two 128-row blocks 2 (q // (n / 256)) + {0, 1} rounded up to 16 (from ``limits``, per tile
@@ -709,10 +709,10 @@ class GroupedGemm:
         token_major: The MMA's M is the tile's bm = 128 tokens (activations as operand A), N the bn weight rows
             (bn 256). The long batches' gate/up where not w256 (act, x_sf_gather 3) and, with fused_out, the long batches'
             down GEMM (x_sf_gather 0: the TMA brings the tile-packed activation scales as the MMA's A scales).
-        w_l2_256: Use 256 B L2 promotion for the weights of token-major GEMMs and the K-128 w256 gate/up
-            (otherwise the descriptor's 128 B).
-        w256: With two_cta, weight-major and without act: the unfused down GEMM as w256 pairs (see two_cta). With
-            act a weight-major two_cta is always w256.
+        w_l2_256: Use 256 B L2 promotion for the weights of token-major GEMMs, the K-128 w256 gate/up
+            and selected MX projections (otherwise the descriptor's 128 B).
+        w256: Use the NVFP4 wide pair for the unfused weight-major down projection.
+            NVFP4 weight-major gate/up pairs always use this layout. MX uses mx_wide.
         clear: Int32 count at clr_ptr zeroed by CTA 0's epilogue threads before their first tile (after the PDL wait
             where the GEMM has one: weight-major with launch_pdl). With fused_out the expert route counts, which
             ReduceRoutes zeroes without fusion; on the long batches' gate/up (token_major or w256, launched without PDL
@@ -1090,7 +1090,13 @@ class GroupedGemm:
                 or (launch_pdl and not skip_empty)
             )
         ), "fused_out requires a down projection with routing weights"
-        assert not clear or fused_out or token_major or self.w256 or (mx and self.wm2 and act)
+        assert (
+            not clear
+            or fused_out
+            or token_major
+            or self.w256
+            or (mx and self.wm2 and act)
+        )
         self.fused_out, self.clear = fused_out, clear
         # claim_tiles: each CTA's first two tiles are round-robin, the rest claimed. The load warp runs at most
         # 1 + ceil(stages / KT) tiles ahead of the epilogue, so a ring one deeper never makes it wait for a free slot.
@@ -3358,10 +3364,16 @@ class GroupedGemm:
                 lim = limits[mb]
             if cutlass.const_expr(self.x_rows):
                 # (the w256 down GEMM: the intermediate's rows themselves, up to the pair's last live row)
-                toks = [cutlass.min(row0 + 16 * i, lim - 1) for i in range(self.cta_bm // 16)]
+                toks = [
+                    cutlass.min(row0 + 16 * i, lim - 1)
+                    for i in range(self.cta_bm // 16)
+                ]
             elif cutlass.const_expr(self.w256 and self.pair_table):
                 # (rows padded to 128: the tokens read only up to the pair's last live row)
-                toks = [rt[cutlass.min(row0 + 16 * i, lim - 1)] for i in range(self.cta_bm // 16)]
+                toks = [
+                    rt[cutlass.min(row0 + 16 * i, lim - 1)]
+                    for i in range(self.cta_bm // 16)
+                ]
             else:
                 toks = [rt[row0 + 16 * i] for i in range(self.cta_bm // 16)]
             for kt in cutlass.range(KT, unroll=1):

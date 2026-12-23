@@ -2,7 +2,8 @@
 
 With ``mx=True, per_token_scale=False``, the input is linear MXFP8 and both
 projections use MXFP4 weights. FC1 requantizes to MXFP8. Small batches can
-use the direct path when both projections fit one wave. The grouped path
+use the direct path when both projections fit one wave. RouteInput stages
+the FP8 rows, their block scales and routing weights. The grouped path
 gathers small tiles directly. Paired 64-row tiles and long batches can
 gather FP8 by token with block scales staged for TMA. MX uses ordinary
 weights throughout.
@@ -892,7 +893,8 @@ class CuteMoE:
             wm_dn = False
         dpair = (
             long
-            and not down_w256 and not wm_dn
+            and not down_w256
+            and not wm_dn
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
             and not (die_w2 and not dr.long_down(H, two))
         )
@@ -1156,7 +1158,7 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # H <= 8192: the gate/up reads the caller's row itself (at most two 16-byte FP4 loads and one 4-byte scale
+        # NVFP4 at H <= 8192: the gate/up reads the caller's row itself (at most two 16-byte FP4 loads and one 4-byte scale
         # load per thread of its 128) and converts the routing weights, with either intermediate; RouteInput's copy
         # and scale expansion are skipped.
         inline = not self.mx and H <= 8192
@@ -1285,8 +1287,17 @@ class CuteMoE:
         )
         if fused:
             return
-        # (a skipped route's row is zeros and its weight 0)
-        red = ReduceRoutes(H, T, 128, 1, inverse=False, launch_pdl=s.launch_pdl)
+        # Only RouteInput publishes all routing weights before the down
+        # projection triggers reduction. Inline weights need the PDL wait.
+        red = ReduceRoutes(
+            H,
+            T,
+            128,
+            1,
+            inverse=False,
+            launch_pdl=s.launch_pdl,
+            prefetch_weights=self.mx and not inline,
+        )
         self._add(
             pl,
             red,
@@ -1545,7 +1556,7 @@ class CuteMoE:
             stream,
         )
         if long and not atomic_offsets(m, long):
-            op = ScanCounts(E)
+            op = ScanCounts(E, pair_experts=self.mx)
             self._add(pl, op, [_ptr(v.partial, I32), I32(g["chunks"])], stream)
         # Each four-byte packed scale store touches its own 32-byte
         # sector. A coalesced pass pays for its launch at about 4 MiB
@@ -2223,7 +2234,14 @@ class CuteMoE:
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
-        if not g["long"] or g["two_rows"] or g["down_w256"] or g["dpair"] or g["wm_dn"] or g["wm_gu"]:
+        if (
+            not g["long"]
+            or g["two_rows"]
+            or g["down_w256"]
+            or g["dpair"]
+            or g["wm_dn"]
+            or g["wm_gu"]
+        ):
             return False
         if self.mx:
             return mx_long_pdl(self.I, self.fused_finalize, self.cta_smem)

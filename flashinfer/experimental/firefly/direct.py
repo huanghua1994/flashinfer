@@ -8,12 +8,12 @@ One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
 issues the scale copies and MMAs. All four warps read the result from TMEM
 and run the epilogue. Only the first column of the 128 x 16 accumulator is used.
 
-When RouteInput runs first (H > 8192), and always in down, warp 1 issues
+When RouteInput runs first (MX or H > 8192), and always in down, warp 1 issues
 the first S stages of weights before the PDL wait. Otherwise gate/up also
 handles routing: it waits before reading ids, then loads a single input row
 with all four warps while the weight transfers are in flight. Each ready
 barrier counts only bytes transferred through TMA. Down loads the gate/up's
-NVFP4 intermediate through TMA or, with ``x_quant``, quantizes the BF16 row
+MXFP8 or NVFP4 intermediate through TMA or, with ``x_quant``, quantizes the BF16 row
 per token into every stage.
 
 Each stage has its own completion barrier. The load warp can reuse a stage
@@ -202,7 +202,14 @@ class DirectGemm:
         mx=False,
     ):
         if mx:
-            if x_quant or wsplit or not unit_a_gs or act != unit_out or compact_sf or input_weights_dtype is not None:
+            if (
+                x_quant
+                or wsplit
+                or not unit_a_gs
+                or act != unit_out
+                or compact_sf
+                or input_weights_dtype is not None
+            ):
                 raise ValueError("MX direct requires ordinary block-scaled operands")
             self.mx = True
             self.sliced_w = mx_slice_k(k)
@@ -273,9 +280,7 @@ class DirectGemm:
             assert act and not x_quant and trigger_late and k <= 8192
         assert not zero_output or self.inline_input
         self.stage_bytes = (
-            w_tx
-            + self.sf_bytes
-            + (0 if x_quant or self.inline_input else a_transfer)
+            w_tx + self.sf_bytes + (0 if x_quant or self.inline_input else a_transfer)
         )
         self.tmem_cols = 64
         self.threads = 128
@@ -367,7 +372,8 @@ class DirectGemm:
             if cutlass.const_expr(part != "a"):
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
                 prims.cp_async_bulk_tensor_shared_cta_global(
-                    st.sW.data_ptr() + slot * self.w_bytes, desc,
+                    st.sW.data_ptr() + slot * self.w_bytes,
+                    desc,
                     [0, w_row % self.n, kk // 128, w_row // self.n]
                     if cutlass.const_expr(self.sliced_w)
                     else [kk // pack, w_row],

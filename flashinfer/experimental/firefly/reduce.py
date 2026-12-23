@@ -8,6 +8,7 @@ Short batches (``vec=4``):
   grouped layouts, 128 / 1 warp after the direct GEMM;
 - the 8 route rows are read from ``inverse`` first, then (with PDL) ``griddepcontrol.launch_dependents``
   and ``wait``, so the index loads overlap the producer;
+- the MX direct reduction reads the routing weights before the wait and the routed data after it;
 - per route one masked ``ld.global.v2.b32`` (4 BF16; ``mov 0`` then ``@p ld``, p = h < H, inline PTX [P4])
   and one weight load, in slot order 0, 2, 4, 6, 1, 3, 5, 7;
 - the fixed FP32 order that keeps every schedule bit-identical: even and odd slots form two chains,
@@ -107,10 +108,23 @@ class ReduceRoutes:
         vec: Columns per thread: 4 (P4 loads) or 8 (16-byte interface loads).
         clear: CTA (0, 0) zeroes ``clear`` Int32 at ``clr_ptr`` after the wait: the expert route counts of
             ``SelectExperts(ranks=True)`` (read by the scatter, long done), ready for the next call.
+        prefetch_weights: The direct gate/up has waited for the routing weights before triggering down.
     """
 
+    prefetch_weights = False
+
     def __init__(
-        self, h, topk, block, num_warps, *, inverse, launch_pdl, vec=4, clear=0
+        self,
+        h,
+        topk,
+        block,
+        num_warps,
+        *,
+        inverse,
+        launch_pdl,
+        vec=4,
+        clear=0,
+        prefetch_weights=False,
     ):
         # even and odd slots form two chains of topk / 2 routes; an odd topk gives the even chain one route more
         # (topk 1: the even chain alone)
@@ -121,6 +135,9 @@ class ReduceRoutes:
         self.inverse, self.launch_pdl, self.vec = inverse, launch_pdl, vec
         assert clear == 0 or launch_pdl, "the counts are zeroed after the wait"
         self.clear = clear
+        if prefetch_weights:
+            assert not inverse and vec == 4
+            self.prefetch_weights = True
 
     @cute.jit
     def __call__(
@@ -165,6 +182,8 @@ class ReduceRoutes:
             rows = [inv[first + s] for s in range(T)]
         else:
             rows = [first + s for s in range(T)]
+        if cutlass.const_expr(self.prefetch_weights):
+            wv = [w[first + s] for s in range(T)]
         if cutlass.const_expr(self.launch_pdl):
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
@@ -211,7 +230,10 @@ class ReduceRoutes:
                 ws[s] = wv[s]
             else:
                 xs[s] = _ld_words_pred(addr, live)
-                ws[s] = w[first + s]
+                if cutlass.const_expr(self.prefetch_weights):
+                    ws[s] = wv[s]
+                else:
+                    ws[s] = w[first + s]
         out = []
         for p in cutlass.range_constexpr(V // 2):  # column pairs (0, 1), (2, 3), ...
             chains = []

@@ -165,6 +165,34 @@ def _reference(pack, w1, w2, gated, offset):
     return result
 
 
+@pytest.mark.parametrize("experts", [3, 6])
+def test_mx_scan_counts(experts):
+    """Check independent expert prefixes, including a partial final scan step."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    from flashinfer.experimental.firefly.moe import _ptr
+    from flashinfer.experimental.firefly.placement import ScanCounts
+
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    gen = torch.Generator(device="cuda").manual_seed(53)
+    counts = torch.randint(
+        0, 129, (2051, experts), device="cuda", dtype=torch.int32, generator=gen
+    )
+    counts[:, 1] = 0
+    partial = torch.empty_like(counts)
+    ptr = _ptr(partial, Int32)
+    scan = cute.compile(ScanCounts(experts, pair_experts=True), ptr, Int32(1), stream)
+    for chunks in (257, 1024, 1025, 2049):
+        partial.copy_(counts)
+        scan(ptr, Int32(chunks), stream)
+        expected = counts.clone()
+        expected[0].zero_()
+        expected[1 : chunks + 1] = counts[:chunks].cumsum(0, dtype=torch.int32)
+        assert torch.equal(partial, expected)
+
+
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("pdl", [False, True])
