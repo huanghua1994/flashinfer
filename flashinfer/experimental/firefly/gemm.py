@@ -586,8 +586,7 @@ def _encode(ptr, dims, strides, box, swizzle128, *, unpack_fp4=False):
 # --------------------------------------------------------------------------------------------
 def use_pdl(op, launch_pdl=None):
     """The kernel launch's PDL attribute: the op's ``launch_pdl`` (or ``launch_pdl``) unless ``op.no_pdl`` (set by
-    ``moe.CuteMoE(enable_pdl=False)``: the same kernels launched without PDL, griddepcontrol then a no-op and the
-    kernels serialized by the stream)."""
+    ``moe.CuteMoE(enable_pdl=False)`` to serialize the selected kernels on the stream)."""
     return (op.launch_pdl if launch_pdl is None else launch_pdl) and not getattr(
         op, "no_pdl", False
     )
@@ -633,11 +632,11 @@ class GroupedGemm:
         act: SwiGLU of the gate/up rows interleaved per 8 (``weights.interleave_gate_up``; output N / 2 columns as
             NVFP4, see below), else BF16 [rows, N].
         launch_pdl: Prefetch weights before ``griddepcontrol.wait`` and trigger dependents.
-        trigger_early: Trigger the dependents at the kernel's start without a PDL wait of its own: the long batches'
-            gate/up (launched without PDL) before a down GEMM launched with PDL, which reads only weights and
-            ScatterChunks' row-block lists before its wait.
+        trigger_early: A gate/up launched without PDL can trigger the down projection at entry. Before its wait
+            the down projection only reads weights and the completed routing tables.
         evict_weights: Load an expert's weights with L2 EVICT_FIRST on its last row block (EVICT_NORMAL
             before, while other row blocks still reuse them), as FlashInfer's swap_ab MoE does.
+        evict_single: Prefer early eviction only for experts with a single row block.
         count_active: Append the number of nonempty experts to the tile table for the claiming decision.
         claim_tiles: Above 0, in a launch with at least this many tiles (``schedule.claim_tiles``), after its two
             round-robin tiles (``bidx``, ``bidx + grid``) each CTA takes the next from the global counter at
@@ -740,6 +739,7 @@ class GroupedGemm:
     x_boxes = 1
     trim_x = False
     mx_pair_columns = False
+    evict_single = False
     sf_vec = SF_VEC
     x_dtype = cutlass.Float4E2M1FN
     w_storage = cutlass.Float4E2M1FN
@@ -758,6 +758,7 @@ class GroupedGemm:
         l2_tiles=0,
         trigger_early=False,
         evict_weights=False,
+        evict_single=False,
         claim_tiles=0,
         count_active=False,
         wpair=False,
@@ -844,7 +845,7 @@ class GroupedGemm:
         if mx:
             if (
                 k128
-                or wpair
+                or (wpair and (act or fused_out or skip_empty or check_rows))
                 or wide
                 or x_sf_gather not in (0, 2)
                 or (not fused_out and not unit_a_gs)
@@ -1000,9 +1001,17 @@ class GroupedGemm:
         # div.full). The weight-major epilogues stage the tile's row scales: each lane loads 4 of them before the
         # accumulator wait, each warp puts them in its 4 * bm bytes of shared memory after it and reads them back as
         # broadcast ld.shared.v4.
-        # evict_weights: weights read for the last time enter L2 as EVICT_FIRST, so they replace each other rather
-        # than other lines.
-        self.evict_weights = evict_weights
+        if evict_single:
+            if (
+                not (mx and act and token_major and x_gather)
+                or two_cta
+                or evict_weights
+            ):
+                raise ValueError(
+                    "Single-block eviction requires an indexed MX gate/up with one CTA"
+                )
+            self.evict_single = True
+        self.evict_weights = evict_weights or evict_single
         # x_sf_gather 3 also for the token-major gate/up (its activation scales are the MMA's A scales)
         assert x_sf_gather in (0, 1, 2, 3)
         assert not x_sf_gather or x_sf_gather == 3 or not self.token_major, (
@@ -1047,19 +1056,28 @@ class GroupedGemm:
         # x_rows (the w256 down GEMM): the gather warps load the activation rows by row (the intermediate's routed
         # rows), not through a token table
         self.x_rows = self.w256 and not act
+        if two_cta and launch_pdl:
+            if not (
+                mx
+                and self.wm2
+                and not (act or fused_out or mx_wide or mx_pair_columns)
+                and not (x_gather or l2_tiles or evict_weights or skip_empty)
+                and bm == bk == 128
+                and k % bk == 0
+            ):
+                raise ValueError("Paired PDL requires a fixed 128-row MX down tile")
         assert not two_cta or (
             (self.token_major and not launch_pdl and not claim_tiles)
             or (
                 self.wm2
                 and (mx or not fused_out)
-                and not launch_pdl
                 and not claim_tiles
                 and x_sf_gather == (3 if self.w256 else 0)
                 and bn == 128
                 and (bm == 128 or (mx and bm == 64 and act == x_gather and not mx_wide))
                 and n % 256 == 0
             )
-        ), "two_cta needs whole pairs without PDL or tile claims"
+        ), "two_cta needs whole pairs without tile claims"
         self.cta_bn = bn // 2 if two_cta and self.token_major else bn
         self.cta_bm = bm * self.row_blocks // 2 if self.wm2 else bm
         self.dealloc_n = (
@@ -1137,6 +1155,18 @@ class GroupedGemm:
         # (TNT = ceil(NT / 2)): per stage two 128-row weight boxes (weight smem slots 2 s and 2 s + 1) and one
         # activation box that both MMAs read, into two accumulators of bm columns per accumulator stage; the
         # activations and their scales come into shared memory once per 256 weight rows instead of once per 128
+        if (
+            mx
+            and wpair
+            and not (
+                bm == 64
+                and bn == bk == 128
+                and n % 256 == 0
+                and acc_stages == 2
+                and not (two_cta or token_major or l2_tiles)
+            )
+        ):
+            raise ValueError("MX weight pairs require a plain 64-row down tile")
         self.wpair = bool(wpair)
         assert not self.wpair or (
             not (two_cta or token_major or self.n_tail or skip_empty or l2_tiles)
@@ -1153,11 +1183,14 @@ class GroupedGemm:
                 mx
                 and self.wm2
                 and not (act or fused_out or mx_wide or skip_empty or check_rows)
-                and bm == bk == 128
+                and bm in (64, 128)
+                and bk == 128
                 and n % 512 == 0
                 and acc_stages == 1
             ):
-                raise ValueError("Column pairs require a plain 128-row MX down pair")
+                raise ValueError(
+                    "Column pairs require a plain 64- or 128-row MX down pair"
+                )
             self.mx_pair_columns = True
             self.tnt = self.nt // 4
         self.wslots = 2 if self.wpair or mx_pair_columns else 1
@@ -1236,10 +1269,10 @@ class GroupedGemm:
         # Warp roles: the epilogue warps, then the worker warpgroup (and the gather warpgroup with x_gather).
         # Each warpgroup handles half the tokens, except for plain
         # stores that can cover a single row block in one warpgroup.
-        split_write = (
-            self.wm2
-            and mx
-            and (act or fused_out or self.row_blocks == 2 or mx_pair_columns)
+        # Two weight slots split the output columns between warpgroups.
+        self.split_columns = mx and self.wslots == 2
+        split_write = self.split_columns or (
+            self.wm2 and mx and (act or fused_out or self.row_blocks == 2)
         )
         self.D = 8 if self.token_major or self.w256 or split_write else 4
         # x_gather (the long batches' gate/up): the activation rows are the MoE input at
@@ -2413,13 +2446,32 @@ class GroupedGemm:
 
     @cute.jit
     def _weight_policy(self, mb, nrb, experts):
-        """L2 policy of row block mb's weight loads (evict_weights): EVICT_FIRST unless the next of the nrb
-        row blocks belongs to the same expert."""
+        """Keep weights for the next block of the same expert or any shared block with evict_single."""
         pol = Int64(EVICT_FIRST)
         if mb + 1 < nrb:
             if experts[mb + 1] == experts[mb]:
                 pol = Int64(EVICT_NORMAL)
+        if cutlass.const_expr(self.evict_single):
+            # Adjacent row blocks can execute concurrently. Even the last
+            # block can load weights before its neighbor has used them.
+            if mb > 0:
+                if experts[mb - 1] == experts[mb]:
+                    pol = Int64(EVICT_NORMAL)
         return pol
+
+    def _pair_weight_tile(self, expert, tile, rank):
+        return expert * self.nt + 2 * self.wslots * (tile % self.tnt) + rank
+
+    @cute.jit
+    def _expect_stage(self, bar, rank, pair_bytes):
+        # Both CTAs' transfers complete on the leader's barrier.
+        if cutlass.const_expr(self.two_cta):
+            if rank == 0:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar, pair_bytes)
+        else:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
 
     @cute.jit
     def _load_warp(
@@ -2622,12 +2674,14 @@ class GroupedGemm:
             if cutlass.const_expr(self.die):
                 start = self._die_first(st, bidx, num_tiles, i // KT)
             if start < num_tiles:
-                wtile = experts[start // NT] * NT + start % NT
-                if cutlass.const_expr(self.wpair):
+                if cutlass.const_expr(self.wm2):
+                    wtile = self._pair_weight_tile(experts[start // TNT], start, rank)
+                elif cutlass.const_expr(self.wpair):
                     wtile = experts[start // TNT] * NT + self.wslots * (start % TNT)
+                else:
+                    wtile = experts[start // NT] * NT + start % NT
                 bar = stage_ready + i
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
+                self._expect_stage(bar, rank, 2 * self.stage_bytes)
                 wp = {}  # the weights' L2 policy (evict_weights)
                 if cutlass.const_expr(self.evict_weights):
                     wp = dict(
@@ -2742,7 +2796,7 @@ class GroupedGemm:
                 # pair tile q: row block q // TNT, this CTA's first weight tile,
                 # its bm / 2 tokens (B tile 2 mb + rank), the activation scales of all bm tokens (mb)
                 mb = self.row_blocks * (tile // TNT)
-                wtile = experts[mb] * NT + 2 * self.wslots * (tile % TNT) + rank
+                wtile = self._pair_weight_tile(experts[mb], tile, rank)
                 wtile_b = wtile
                 xb = 2 * mb + rank
                 if cutlass.const_expr(self.mx and not self.x_gather):
@@ -2799,16 +2853,7 @@ class GroupedGemm:
                 bar = stage_ready + slot
                 if seq >= PREFETCH:
                     cute.arch.mbarrier_wait(stage_free + slot, phase ^ 1)
-                    if cutlass.const_expr(self.two_cta):
-                        # the leader expects both CTAs' bytes; the TMA (cta_group::2) completes on the leader's barrier
-                        if rank == 0:
-                            with cute.arch.elect_one():
-                                cute.arch.mbarrier_arrive_and_expect_tx(bar, pair_bytes)
-                    else:
-                        with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(
-                                bar, self.stage_bytes
-                            )
+                    self._expect_stage(bar, rank, pair_bytes)
                     if cutlass.const_expr(self.n_tail):  # (N tile, K tile, expert)
                         # A pair loads one 128-row weight half per CTA.
                         # Both CTAs need the full tile of weight scales.
@@ -3025,7 +3070,7 @@ class GroupedGemm:
 
     def set_w256_grid(self, grid_ctas, rows):
         """Specialize the static step per list before compilation. Keep the original step if neither list rotates."""
-        # q can be 1, shifting the second wave already. This relies on CTA pairs having no PDL
+        # q can be 1, shifting the second wave already. This relies on w256 pairs having no PDL
         # prefetch, which would use _die_first(wave=1) instead of the rotated _die_step.
         pairs = grid_ctas // 2
         if self.die:
@@ -4695,8 +4740,8 @@ class GroupedGemm:
         TNT = self.tnt
         bm = self.bm
         local = tidx
-        slots = 1 if self.mx_pair_columns else self.wslots
-        if cutlass.const_expr(self.row_blocks == 2 or self.mx_pair_columns):
+        slots = 1 if self.split_columns else self.wslots
+        if cutlass.const_expr(self.row_blocks == 2 or self.split_columns):
             tmem_base = tmem_base + (tidx // 128) * bm
             local = tidx % 128
             warp = warp % 4
@@ -4721,6 +4766,8 @@ class GroupedGemm:
                     nb = 4 * (tile % TNT) + rank + 2 * (tidx // 128)
             if cutlass.const_expr(self.wpair):
                 nb = self.wslots * (tile % TNT)
+                if cutlass.const_expr(self.mx):
+                    nb = nb + tidx // 128
             expert = experts[mb]
             row_end = limits[mb]
             wg = Float32(1.0) if cutlass.const_expr(self.mx) else w_gs[expert]

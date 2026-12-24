@@ -933,10 +933,10 @@ def test_mx_relu_paired_tail(fused):
     for size in (e * 40, e * 208, m):
         g = layer._geometry(size)
         assert g["two"] == (size >= e * 208)
-        if size == e * 208:
+        if size == e * 208 or (size == m and not fused):
             assert g["mx_wide"] and g["wm_dn"] and not g["dpair"]
-        if size == m:
-            assert not g["mx_wide"] and g["dpair"] == fused
+        if size == m and fused:
+            assert not g["mx_wide"] and g["dpair"]
         layer.ws.bufs["sf2"].fill_(255)
         output = layer(
             q[:size],
@@ -982,10 +982,89 @@ def test_mx_routed_input_scales(h, inter, fused):
 @pytest.mark.parametrize("m", [8191, 8192])
 def test_mx_indexed_scale_boundary(m):
     """An indexed route contributes 64 scale bytes at this hidden size."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
     from flashinfer.experimental.firefly.scatter import BlockScales
 
     ops = _check_routed_scales(8, m, 2048, 512, False, pdl=True, paired=False)
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.evict_single and not down.evict_single
     assert sum(isinstance(op, BlockScales) for op in ops) == int(m == 8192)
+
+
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize("inter,overlap", [(512, True), (2048, True), (2176, False)])
+def test_mx_down_pair_pdl(pdl, inter, overlap):
+    """Replay fixed-row pairs with a short, full or partial prefetch window."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm, use_pdl
+
+    ops = _check_routed_scales(
+        128, 4609, 2048, inter, False, pdl, paired=False, local=64
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.token_major and not up.two_cta and down.wm2
+    assert not up.evict_single
+    assert up.trigger_early == down.launch_pdl == overlap
+    assert use_pdl(down) == (pdl and overlap)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("local", [64, 128])
+def test_mx_relu_pair_padding(fused, local):
+    """Replay with skipped routes and empty second halves of row pairs."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        128, 4544, 2048, 2432, fused, True, False, gated=False, local=local
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.token_major and up.two_cta
+    assert (down.row_blocks == 2) == (not fused and local == 128)
+
+
+@pytest.mark.parametrize(
+    "e,m,h,inter,fused,wide,wpair",
+    [
+        (192, 1153, 4096, 2048, False, False, False),
+        (256, 1024, 4096, 512, False, False, False),
+        (256, 1024, 4096, 2048, False, False, True),
+        (256, 1536, 4096, 2048, False, False, True),
+        (256, 1537, 4096, 2048, False, True, False),
+        (256, 1537, 4096, 2048, True, False, False),
+        (256, 1537, 4096, 1920, False, False, False),
+        (256, 1537, 4352, 2048, False, False, True),
+        (256, 1791, 4608, 2304, False, True, False),
+    ],
+)
+def test_mx_short_pair_columns(e, m, h, inter, fused, wide, wpair):
+    """Check column sharing across wave, row, K and alignment boundaries."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        e, m, h, inter, fused, True, paired=True, topk=8, pair_columns=wide
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.wm2 and down.mx_pair_columns == wide
+    assert down.wpair == wpair
+    if wpair:
+        assert down.acc_stages == 2 and down.wslots == 2 and down.D == 8
+    assert down.launch_pdl == (not wide)
+    assert up.trigger_early == (not fused and not wide)
+
+
+@pytest.mark.parametrize("topk,vec", [(4, 8), (5, 16), (8, 16), (10, 8)])
+def test_mx_reduce_width(topk, vec):
+    """Replay with skipped routes and an output aligned to 16 bytes only."""
+    from flashinfer.experimental.firefly.reduce import ReduceRoutes
+
+    m, h = 4609, 2048
+    buf = torch.empty(m * h + 8, device="cuda", dtype=torch.bfloat16)
+    out = buf[8:].view(m, h)
+    assert out.data_ptr() % 32 == 16
+    ops = _check_routed_scales(
+        128, m, h, 512, False, True, False, local=64, topk=topk, out=out
+    )
+    (red,) = [op for op in ops if isinstance(op, ReduceRoutes)]
+    assert red.vec == vec
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1001,6 +1080,8 @@ def test_mx_density_replay(fused, local, m):
     gu = [op for op in ops if isinstance(op, GroupedGemm) and op.act]
     expected = [(True, 4), (False, 4)] if local == 128 and m <= 4096 else [(True, 0)]
     assert [(op.token_major, op.density_topk) for op in gu] == expected
+    assert gu[0].evict_single == (local == 128 and not fused)
+    assert not any(op.evict_single for op in gu[1:])
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1008,8 +1089,99 @@ def test_mx_density_replay(fused, local, m):
 @pytest.mark.parametrize("gated", [False, True])
 def test_mx_paired_gather(fused, pdl, gated):
     """Replay paired gathers across both halves of a 64-row tile."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm, use_pdl
+
     e, h, inter = (256, 4096, 1152) if gated else (448, 2048, 4096)
-    _check_routed_scales(e, 8 * e + 1, h, inter, fused, pdl, paired=True, gated=gated)
+    ops = _check_routed_scales(
+        e, 8 * e + 1, h, inter, fused, pdl, paired=True, gated=gated
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert not up.launch_pdl
+    assert up.trigger_early == (gated and not fused)
+    assert use_pdl(down) == (pdl and gated)
+
+
+def test_mx_gather_work_budget():
+    """A single column tile needs more expert work than two tiles do."""
+    from flashinfer.experimental.firefly.schedule import mx_gather_pairs
+
+    def paired(experts, n):
+        return mx_gather_pairs(2048, n, experts, 144, 224 * 1024, True, dense=True)
+
+    assert not paired(192, 256)
+    assert paired(192, 512)
+    assert paired(384, 256)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("pdl", [False, True])
+def test_mx_dense_paired_gather(fused, pdl):
+    """Check both sides of the half-tile boundary and replay the gathered path."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+
+    e, topk, h, inter = 320, 8, 2048, 512
+    m = 32 * e // topk
+    layer = CuteMoE(
+        e,
+        topk,
+        h,
+        inter,
+        max_tokens=m + 1,
+        activation=SwiGLU(),
+        enable_pdl=pdl,
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+    )
+    prefetch = pdl and not fused
+    assert layer._geometry(m)["wm_gu"] == prefetch
+    if prefetch:
+        _check_routed_scales(e, m, h, inter, fused, pdl, paired=True, topk=topk)
+    _check_routed_scales(e, m + 1, h, inter, fused, pdl, paired=True, topk=topk)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_mx_gather_workspace_pdl(first):
+    """Switching off prefetch can bring back the full staged input."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+
+    e, topk, h, inter = 320, 8, 2048, 512
+    m = 32 * e // topk
+    for pdl in (first, not first):
+        layer = CuteMoE(
+            e,
+            topk,
+            h,
+            inter,
+            max_tokens=m + int(first),
+            activation=SwiGLU(),
+            enable_pdl=pdl,
+            use_fused_finalize=False,
+            per_token_scale=False,
+            mx=True,
+        )
+        for key, size in layer._sizes(m).items():
+            if size:
+                assert layer.ws.bufs[key].numel() >= size
+
+
+def test_mx_gather_prefetch_budget():
+    """Keep dense and long-loop pairs while allowing enough work for prefetch."""
+    from flashinfer.experimental.firefly.schedule import mx_gather_pairs
+
+    def paired(e, h, n, dense=False, prefetch=True):
+        return mx_gather_pairs(
+            h, n, e, 144, 224 * 1024, True, dense=dense, prefetch=prefetch
+        )
+
+    assert not paired(224, 2048, 512)
+    assert paired(225, 2048, 512)
+    assert not paired(225, 2048, 256)
+    assert not paired(225, 2048, 512, prefetch=False)
+    assert paired(180, 2048, 512, dense=True)
+    assert paired(144, 5120, 256)
+    assert not paired(512, 1792, 512)
+    assert not paired(512, 2048, 2304)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1097,34 +1269,58 @@ def _repeated_weights(e, h, inter, gated):
 
 
 @pytest.mark.parametrize(
-    "gated,fused,inter",
+    "gated,fused,inter,m",
     [
-        (True, False, 2048),
-        (True, True, 2048),
-        (False, False, 2048),
-        (False, False, 2432),
+        (True, False, 2048, 8192),
+        (True, True, 2048, 8192),
+        (True, False, 2048, 8960),
+        (True, True, 2048, 8960),
+        (False, False, 2048, 15360),
+        (False, False, 2432, 15360),
+        (False, True, 3200, 15360),
+        (False, True, 3328, 15360),
     ],
 )
-def test_mx_row_width_replay(gated, fused, inter):
+def test_mx_row_width_replay(gated, fused, inter, m):
     """Keep output, inverse and scale rows aligned as the grid width changes."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
-    e, h, m = (256, 5120, 8960) if gated else (384, 1280, 15360)
+    e, h = (256, 5120) if gated else (384, 1280)
     ops = _check_routed_scales(
         e, m, h, inter, fused, pdl=True, paired=False, gated=gated, check_rows=True
     )
-    paired = [op for op in ops if isinstance(op, GroupedGemm) and op.check_rows]
-    assert [op.pair_rows for op in paired] == [128, 256, 128, 256]
-    assert [op.token_major for op in paired] == [not gated, not gated, False, False]
-    assert [op.two_cta for op in paired] == [gated, True, True, True]
+    gemms = [op for op in ops if isinstance(op, GroupedGemm)]
+    if fused and not gated:
+        assert [op.check_rows for op in gemms] == [False, True, True]
+        assert [op.pair_rows for op in gemms] == [128, 128, 256]
+        assert [op.token_major for op in gemms] == [True, False, False]
+        assert [op.two_cta for op in gemms] == [False, True, True]
+        assert [op.zero_rows for op in gemms] == [h, 0, 0]
+    else:
+        assert all(op.check_rows for op in gemms)
+        assert [op.pair_rows for op in gemms] == [128, 256, 128, 256]
+        assert [op.token_major for op in gemms] == [not gated, not gated, False, False]
+        assert [op.two_cta for op in gemms] == [gated, True, True, True]
+    assert all(not op.launch_pdl and not op.trigger_early for op in gemms)
 
 
 def _check_routed_scales(
-    e, m, h, inter, fused, pdl, paired, gated=True, local=None, check_rows=False
+    e,
+    m,
+    h,
+    inter,
+    fused,
+    pdl,
+    paired,
+    gated=True,
+    local=None,
+    check_rows=False,
+    topk=4,
+    out=None,
+    pair_columns=False,
 ):
     from flashinfer.experimental.firefly import moe
 
-    topk = 4
     act = SwiGLU() if gated else ReLU2()
     layer = moe.CuteMoE(
         e,
@@ -1143,7 +1339,7 @@ def _check_routed_scales(
     g = layer._geometry(m)
     if paired:
         assert g["bm"] == 64 and g["wm_gu"] and g["gather_input"]
-        assert g["wm_dn"] == (not gated)
+        assert g["wm_dn"] == (not gated or pair_columns)
         assert layer._sizes(m)["q"] == 4 * g["rows"]
     else:
         assert g["long"]
@@ -1155,6 +1351,8 @@ def _check_routed_scales(
     slot = torch.arange(topk, device="cuda")
     ids = ((row + slot) % e).int()
     route = dict(topk_ids=ids, topk_weights=torch.ones(m, topk, device="cuda"))
+    if out is not None:
+        route["out"] = out
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -1166,7 +1364,11 @@ def _check_routed_scales(
         tails = torch.arange(len(counts), device="cuda").repeat_interleave(counts)
         for shift in (-1, 0, 1, 2, 3, -1) if check_rows else (0, 1, 2, 3):
             ids.copy_((row * shift + slot) % e)
-            if shift == -1:
+            if shift == -1 and m * topk == 128 * e:
+                # Move one route for three eighths of the experts.
+                # The receivers each spill into their second block.
+                ids[: 3 * e // 8, 0].add_(e // 2).remainder_(e)
+            elif shift == -1:
                 # One expert needs an empty second half. The rest pair.
                 ids[(ids == 0) & (row < m // 2)] = e
             else:
@@ -1206,4 +1408,9 @@ def _check_routed_scales(
     torch.cuda.current_stream().wait_stream(stream)
     plan = layer.plan(m)
     ops = {id(compiled): op for op, compiled in moe._COMPILED.values()}
-    return [ops[id(compiled)] for compiled, _ in plan.launches]
+    launches = [ops[id(compiled)] for compiled, _ in plan.launches]
+    if not g["long"] and g["gather_input"]:
+        scatter = next(op for op in launches if isinstance(op, moe.Scatter))
+        up = next(op for op in launches if isinstance(op, moe.GroupedGemm))
+        assert scatter.mx_gather and not scatter.launch_pdl and not up.launch_pdl
+    return launches

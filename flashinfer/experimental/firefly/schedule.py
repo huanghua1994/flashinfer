@@ -180,18 +180,28 @@ def mx_gather_32(m, topk, experts):
     return 0.5 * math.erfc((32.5 - mean) / (sd * math.sqrt(2))) <= 0.10
 
 
-def mx_gather_pairs(k, n, experts, sms, capacity, gated):
+def mx_gather_pairs(k, n, experts, sms, capacity, gated, *, dense, prefetch=False):
     """Amortize the paired gather's setup and static tile assignment.
 
     Each CTA stages 32 activation rows and 128 weight rows per K128
-    step, plus two scale atoms. Count one row block per local expert
-    and require four pipeline turns per SM for each output tile.
-    Gated tiles need three turns to amortize the epilogue exchange.
+    step, plus two scale atoms. Estimate the work from one row block
+    per local expert and require at least four pipeline turns per SM.
+    Gated tiles normally need three turns for the epilogue exchange.
+    For a non-expanding projection with dense tiles and no early
+    eviction, halve the K requirement to avoid the activation copy.
+    Prefetching the down weights also makes the shorter loop viable
+    at lower density. Require one extra turn to cover the setup cost.
+    Count up to two output tiles toward the per-SM work budget.
     ReLU tiles have no exchange and can pair both projections when
     the longer down projection covers three turns.
     """
     stages = (capacity - 3072) // ((32 + 128) * 128 + 2 * 512)
     span = stages * 128
+    if gated and (dense or prefetch) and n <= k and n % 256 == 0:
+        tiles = min(2, n // 256)
+        turns = 4 if dense else 5
+        if 2 * k >= 3 * span and experts * k * tiles >= sms * turns * span:
+            return True
     if experts * k < sms * 4 * span:
         return False
     if gated:
@@ -267,13 +277,15 @@ def mx_relu_pairs(m, topk, n, k, experts, capacity):
     return padded_rows(m, topk, experts, 256) <= 1.10 * single
 
 
-def mx_long_pdl(k, fused, capacity):
+def mx_long_pdl(k, fused, capacity, *, paired=False):
     """Overlap the last projection tiles with the first down weight loads.
 
     Fused tiles have extra output work. With independent reduction the
     launch overlap pays off mainly for short down projections, within
     two turns of the 128-row weight-major pipeline.
     """
+    if paired:
+        return not fused and k <= 2 * _mx_pair_span(capacity)
     stages = (capacity - 2048) // (2 * 128 * 128 + 2 * 512)
     return fused or k <= 2 * stages * 128
 
@@ -282,6 +294,23 @@ def _mx_pair_span(capacity):
     # Reserve 3 KiB for alignment, routing data and barriers.
     stages = (capacity - 3072) // ((64 + 128) * 128 + 2 * 512)
     return stages * 128
+
+
+def mx_gather_down(m, topk, experts, h, i, sms, capacity, *, paired=True):
+    """Reuse a 64-row activation tile across two weight slots per CTA.
+
+    Require twice the paired pipeline span in K and 24 waves at one
+    block per expert. CTA pairs also give up a second accumulator
+    and launch overlap, so require more than three quarters fill.
+    """
+    ctas = 2 if paired else 1
+    columns = 256 * ctas
+    return (
+        h % columns == 0
+        and (not paired or m * topk > 48 * experts)
+        and i >= 2 * _mx_pair_span(capacity)
+        and experts * (h // columns) >= 24 * (sms // ctas)
+    )
 
 
 def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
@@ -305,7 +334,7 @@ def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
     return gate_up, down, gate_up and check_density
 
 
-def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up):
+def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up, fused):
     """Consider both row widths where extra launches are small relative to a GEMM.
 
     Require enough waves to amortize the extra dispatches. With a
@@ -328,8 +357,14 @@ def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up):
     # Below the static pairing threshold, let the actual number of
     # unmatched row blocks decide. Require two full pipeline turns
     # in the down projection to pay for the extra launches.
+    turns = 2 * _mx_pair_span(capacity)
+    # Fused ReLU has no reduction tail to amortize an unused grid.
+    # Require the work of 24 waves of 256-row, 256-column pairs at
+    # the minimum K, allowing a longer K to pay for fewer waves.
+    if fused and routes * h * i < 24 * (sms // 2) * 256 * 256 * turns:
+        return False
     return (
-        i >= 2 * _mx_pair_span(capacity)
+        i >= turns
         and routes < 192 * experts
         and padded_rows(m, topk, experts, 256)
         <= 1.10 * padded_rows(m, topk, experts, 128)

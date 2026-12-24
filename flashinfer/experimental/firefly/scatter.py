@@ -424,8 +424,10 @@ class Scatter:
             limits_ptr,
             count_ptr,
         )
-        # publish inverse[], the tiles and the row count before the dependents may launch
-        if cutlass.const_expr(not self.early):
+        # Publish inverse[], tiles and the row count before signaling a
+        # dependent grid. Paired gathers disable PDL and wait for this
+        # kernel to finish before reading the row table.
+        if cutlass.const_expr(not self.early and self.launch_pdl):
             cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier()
             cute.arch.griddepcontrol_launch_dependents()
@@ -973,6 +975,15 @@ class ScatterChunks:
                 # Stay within the original workspace, even on replay.
                 capacity = (routes + (BM - 1) * (E + 1)) // BM
                 wide = wide & (blocks + singles <= capacity)
+                if cutlass.const_expr(not self.token_major_up):
+                    # The weight-major workspace also fits one pair
+                    # per expert on average. Within that allocation
+                    # use the same budget as a statically wide plan.
+                    wide = wide | (
+                        (blocks + singles <= 2 * E)
+                        & (2 * singles <= blocks)
+                        & (routes + (BM // 2) * singles <= BM * blocks)
+                    )
             pad = pad + Int32(cutlass.select_(wide, odd * BM, Int32(0)))
             total = (blocks + Int32(cutlass.select_(wide, singles, Int32(0)))) * BM
         if t < E:

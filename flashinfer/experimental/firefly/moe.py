@@ -76,8 +76,8 @@ H = 2048, M = 8-32; the w256 gate/up about 5%). The outputs equal those of a per
 all 1. A calibrated activation scale is the caller's to fold into the gate/up's per-expert ``w1_gs``, as
 FlashInfer's per-tensor backends fold it into their ``w1_alpha``.
 
-Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False`` (the same kernels
-launched without PDL).
+Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False``
+(serialize kernels and disable schedules that rely on early weight prefetch).
 
 Locality domains (sm_107a, and SM100 / SM103 where the driver reports two; ``locality``): ``weights.localize_weights``
 adds copies of the weights in the split layout (w1d / w2d: each expert's first N / 2 rows in die 0's memory, the
@@ -128,6 +128,7 @@ from .schedule import (
     rotate_w256,
     direct_mx_stages,
     mx_gather_32,
+    mx_gather_down,
     mx_gather_pairs,
     mx_long_pdl,
     mx_promote_weights,
@@ -582,8 +583,8 @@ class CuteMoE:
         activation: The gated activation (``activation.py``: SwiGLU(alpha, beta, limit), SwiGLUStep, GeGLU, GeGLUTanh,
             SiTU(gate_scale, linear_scale), or FlashInfer's objects of these names, as ``MoEConfig(activation=)``);
             None: the plain SwiGLU.
-        enable_pdl: Launch with PDL (FlashInfer's ``ExecutionConfig(enable_pdl=)``; None: True). False: the same
-            kernels without the PDL launch attribute (griddepcontrol a no-op, the kernels serialized).
+        enable_pdl: Launch with PDL (FlashInfer's ``ExecutionConfig(enable_pdl=)``; None: True). False: serialize
+            launches and disable MX gather choices that rely on early weight prefetch.
         per_token_scale: The input's scales (FlashInfer's ``QuantConfig(per_token_scale=)``): True, per-token (a row
             scale per token, ``gs``); False, per-tensor (unit global scale, no row scales: ``gs`` is None).
         local_expert_offset, local_num_experts: Expert parallelism (FlashInfer's ``ExpertConfig`` fields): this rank
@@ -715,6 +716,7 @@ class CuteMoE:
             self.sm107,
             self.ld,
             self.mx,
+            self.mx and self.enable_pdl,  # MX gather can replace the staged input.
         )
         if key not in _SIZES:
             sizes = {}
@@ -857,8 +859,28 @@ class CuteMoE:
             if check_density and self.E_total != E:
                 wm_gu = check_density = False
         elif self.mx and bm == 64:
-            wm_gu = mx_gather_pairs(H, N1, E, self.sms, self.cta_smem, self.gated)
-            wm_dn = wm_gu and not self.gated
+            wm_gu = mx_gather_pairs(
+                H,
+                N1,
+                E,
+                self.sms,
+                self.cta_smem,
+                self.gated,
+                dense=self.E_total == E
+                and m * T > (bm // 2) * E
+                and not weight_evict("GU", m),
+                prefetch=self.enable_pdl
+                and not self.fused_finalize
+                and self.E_total == E,
+            )
+            wm_dn = wm_gu and (
+                not self.gated
+                or (
+                    not self.fused_finalize
+                    and self.E_total == E
+                    and mx_gather_down(m, T, E, H, self.I, self.sms, self.cta_smem)
+                )
+            )
         two = (
             long
             and not wm_gu
@@ -892,6 +914,16 @@ class CuteMoE:
         # blocks to the wide down projection. A narrow fused store
         # cannot consume the empty half of a token-major pair.
         mx_wide = long and wm_dn and (wm_gu or two) and mx_wide_rows(m, T, self.E_total)
+        # ReLU already limits padding when pairing the first projection.
+        # Share one weight load over both halves of its existing row pair.
+        if (
+            two
+            and wm_dn
+            and not self.gated
+            and not self.fused_finalize
+            and self.E_total == E
+        ):
+            mx_wide = True
         if two and not mx_wide and (self.gated or self.fused_finalize):
             wm_dn = False
         dpair = (
@@ -914,18 +946,24 @@ class CuteMoE:
             wm_dn = two_cta_down(m, T, H, self.I, E, mx=self.mx)
         # Both projections consume the row table chosen by scatter.
         # A token-major gate/up uses one CTA per 128 rows, pairing the
-        # CTAs only when the down projection also consumes 256 rows.
+        # CTAs only for separate reduction with a 256-row down tile.
         check_rows = (
             self.mx
             and long
             and wm_dn
             and not (two or dpair or check_density)
             and self.E_total == E
-            and (wm_gu or (not self.gated and not self.fused_finalize))
-            and mx_check_rows(m, T, E, H, self.I, self.sms, self.cta_smem, wm_gu)
+            and (wm_gu or not self.gated)
+            and mx_check_rows(
+                m, T, E, H, self.I, self.sms, self.cta_smem, wm_gu, self.fused_finalize
+            )
         )
         pad = 2 * bm if (two and not tbl) or mx_wide else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
+        if check_rows and wm_gu:
+            # At one block per expert the narrow bound can fall just
+            # short of one pair per expert. Reserve the missing rows.
+            rows = max(rows, 2 * bm * E)
         mb = token_bucket(m, self.max_tokens)
         # Weight-major pairs split the input rows across CTAs. Allow
         # twice as many gathers when scale rows fill whole vectors
@@ -961,7 +999,7 @@ class CuteMoE:
             chunks=cdiv(m, ROUTE_TOKENS),
             mb=mb,
             # the gate/up's tile table (place_tiles) holds the bucket's tiles
-            tiles_cap=cdiv(mb * T + E * (pad - 1), pad) * pad // bm,
+            tiles_cap=max(rows, cdiv(mb * T + E * (pad - 1), pad) * pad) // bm,
         )
         return g
 
@@ -1358,7 +1396,12 @@ class CuteMoE:
                 )
                 for wide in (False, True)
             )
-        for up in branches:
+        up_branches = branches
+        if b.g["check_rows"] and self.fused_finalize and not self.gated:
+            # Each 128-row tile can use the same single-CTA up projection
+            # for either padding. Only the down projection needs a choice.
+            up_branches = (b._replace(g=dict(b.g, check_rows=False)),)
+        for up in up_branches:
             self._queue_gate_up(pl, up, c, v, self._gate_up_spec(up, c))
         for down in branches:
             self._queue_down(pl, down, c, v, self._down_spec(down, c))
@@ -1804,6 +1847,9 @@ class CuteMoE:
                     token_major=False,
                     two_cta=True,
                     launch_pdl=False,
+                    # On short batches Scatter has finished the row table.
+                    # Let a single-CTA down projection prefetch its weights.
+                    trigger_early=pdl and not (fused or g["wm_dn"]),
                     acc_stages=1 if g["mx_wide"] else 2,
                     mx_wide=g["mx_wide"],
                     # Favor activation reuse for lightly filled gated
@@ -1812,7 +1858,18 @@ class CuteMoE:
                     and N1 <= H
                     and (not long or g["check_density"]),
                 )
-            if not long or g["wm_gu"]:
+            if long and not g["wm_gu"]:
+                # A single CTA can use the native descriptor without a
+                # per-CTA copy. Keep the larger L2 promotion for pairs.
+                gkw["w_l2_256"] = two
+                if (
+                    self.gated
+                    and g["gather_input"]
+                    and self.E_total == E
+                    and not (two or fused or gu_ev)
+                ):
+                    gkw["evict_single"] = True
+            else:
                 gkw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, N1, H, self.sms
                 )
@@ -1864,6 +1921,9 @@ class CuteMoE:
         bm, long, two, tiles = g["bm"], g["long"], g["two"], g["tiles"]
         fused, ns, place, sf_gather = self.fused_finalize, c.ns, c.place, c.sf_gather
         gu = spec.tiles
+        if self.mx and not long and g["gather_input"]:
+            # Indexed Scatter publishes its row table at kernel completion.
+            assert not spec.kw["launch_pdl"], "paired gather must wait for Scatter"
         pl.sched = pl.sched._replace(gate_up=gu)
         ones_gs = not self.mx and not self.row_scales and (ns or g["w256"])
         zero_rows = long and fused
@@ -1936,8 +1996,8 @@ class CuteMoE:
         bn 256 with the stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles
         (wide_down_pairs: K 256, the most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
         pairs where two_cta_down), by die or ``wsplit``; on sm_107a's rules weight pairs (weight_pair_down) and the
-        shared memory of short_down_smem / ``DieRules.cta_smem`` / ``DieRules.long_down_smem``. Long batches' 1-CTA
-        down GEMMs with PDL (``_long_down_pdl``)."""
+        shared memory of short_down_smem / ``DieRules.cta_smem`` / ``DieRules.long_down_smem``. For long batches,
+        ``_long_down_pdl`` selects single CTAs and eligible MX weight-major pairs for PDL."""
         E, H, T, k2 = self.E, self.H, self.topk, self.I
         m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
         bm, long, two_rows = g["bm"], g["long"], g["two_rows"]
@@ -1955,7 +2015,7 @@ class CuteMoE:
                 mx=True,
                 mx_wide=g["mx_wide"],
                 check_rows=g["check_rows"],
-                launch_pdl=pdl and not wm2,
+                launch_pdl=pdl and (long or not wm2),
                 unit_a_gs=not fused,
                 fused_out=fused,
                 clear=E if fused and not long else 0,
@@ -1974,22 +2034,37 @@ class CuteMoE:
                 kw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, H, k2, self.sms
                 )
-            # Reuse one activation tile across two column pairs while
-            # the average load fits three quarters of a row block. At
-            # higher density, keep the deeper two-accumulator pipeline.
+            # Reuse one activation tile across two column pairs. The
+            # short paired down already accounts for the setup cost.
+            # On long batches keep two accumulators at higher density.
             if (
-                long
-                and self.gated
+                self.gated
                 and not fused
                 and g["wm_gu"]
                 and wm2
                 and not (two_rows or g["check_density"])
                 and self.E_total == E
                 and H % 512 == 0
-                and 4 * m * T <= 3 * bm * E
+                and (not long or 4 * m * T <= 3 * bm * E)
             ):
                 acc = kw["acc_stages"] = 1
                 kw["mx_pair_columns"] = True
+            elif (
+                not long
+                and self.gated
+                and bm == 64
+                and g["wm_gu"]
+                and not (wm2 or fused or kw["l2_tiles"])
+                and pdl
+                and self.E_total == E
+                and mx_gather_down(
+                    m, T, E, H, k2, self.sms, self.cta_smem, paired=False
+                )
+            ):
+                # Keep the same task threshold for dynamic scheduling.
+                # Halving it for wider tiles adds claims to nearly full
+                # row blocks with little load imbalance to recover.
+                kw["wpair"] = True
             dn = self._mx_stages(H, k2, bm, dn, False, kw)
             if (
                 bm == 16
@@ -2259,6 +2334,18 @@ class CuteMoE:
         if fused or (g["check_rows"] and not g["mx_wide"]):
             return
         rblock, rwarps, rvec = reduce_shape(m, H)
+        # One warp covers 512 columns with half as many index and weight loads.
+        # Short route lists gain little. Above 64 live input words per thread
+        # the register pressure costs more than the wider loads save.
+        if (
+            self.mx
+            and g["long"]
+            and rvec == 8
+            and 4 < T <= 8
+            and H % 512 == 0
+            and v.routed.data_ptr() % 32 == 0
+        ):
+            rblock, rwarps, rvec = 512, 1, 16
         # (a skipped route has inverse -1, the zero row in front of routed, and weight 0)
         clear = E if c.ranked else 0
         red = ReduceRoutes(
@@ -2268,7 +2355,7 @@ class CuteMoE:
             pl,
             red,
             [
-                _ptr(v.routed, BF16),
+                _ptr(v.routed, BF16, 32 if rvec == 16 else 16),
                 _arg("wts", F32),
                 _arg("out", BF16),
                 _ptr(v.inverse, I32),
@@ -2287,24 +2374,29 @@ class CuteMoE:
         return _ptr(t[n:] if second else t[:n], U8, 128)
 
     def _long_down_pdl(self, b):
-        """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
-        at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
-        ``mx_long_pdl`` or ``rules.long_pdl`` allows it and the down is 1-CTA, i.e. not as CTA pairs (``down_pairs``, unfused ``two_cta_down``) and
-        not after the gate/up's CTA pairs (it skips their padding's empty row blocks, ``skip_empty``). Before its wait
-        the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
-        gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
+        """Overlap the gate/up tail with independent down weight loads.
+
+        ScatterChunks has already published the row table. Only use a
+        single gate/up grid followed by a fixed-row projection without
+        skipped tiles. The paired path consumes one column pair per tile.
+        """
         g = b.g
         if (
             not g["long"]
             or g["two_rows"]
             or g["down_w256"]
             or g["dpair"]
-            or g["wm_dn"]
             or g["wm_gu"]
+            or g["check_rows"]
+            or g["check_density"]
         ):
             return False
+        if g["wm_dn"] and not (self.mx and self.gated and not any(b.local)):
+            return False
         if self.mx:
-            return mx_long_pdl(self.I, self.fused_finalize, self.cta_smem)
+            return mx_long_pdl(
+                self.I, self.fused_finalize, self.cta_smem, paired=g["wm_dn"]
+            )
         return self.rules.long_pdl(self.H)
 
     def _split_kw(self, b, which, die):

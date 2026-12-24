@@ -42,19 +42,49 @@ together for weight reuse. The gate/up projection keeps claiming when
 its gather warps also clear the output for fused reduction. Each graph
 replay makes the decision from that replay's routes.
 
-Paired 64-row gate/up
-tiles gather FP8 from the input. Each CTA loads 32 rows and shares them
-with its partner. Scatter writes the packed scales and one 32-bit token
+Paired 64-row gate/up tiles gather FP8 from the input. Each CTA
+loads 32 rows and shares them with its partner.
+Scatter writes the packed scales and one 32-bit token
 index per padded route. It runs without PDL before the paired launch.
-The gated path keeps a single CTA for the down projection. With a
-long enough intermediate dimension, ReLU2 can pair both projections.
+On the full expert set, non-expanding gated projections can use paired
+gathers with a shorter K loop when the mean load exceeds half a
+tile and copied rows would compete with weights in L2. With PDL
+and independent reduction, a projection with one more turn of work
+per SM can use this shorter loop across the 64-row path. When PDL
+is disabled these extra pairs revert to staging the input, so the
+workspace size cache distinguishes the two settings. The work
+estimate counts at most two 256-column tiles toward the minimum
+number of pipeline turns per SM. With a long enough intermediate
+dimension, ReLU2 can pair both projections.
 Single-CTA 64-row gate/up tiles use `padded_rows * H` bytes for copied
 FP8 rows.
+
+With PDL and independent reduction, a paired 64-row gate/up waits for
+scatter to finish, then lets a single-CTA down projection prefetch
+weights. The down projection waits for gate/up to finish before reading
+intermediate activations or their scales.
+
+With fused reduction the gated 64-row path keeps a single CTA for
+the down projection. With independent reduction and all experts local,
+a paired gated gather can also share the down input across 512
+output columns.
+This requires an output width divisible by 512, an average load above
+three quarters of a row block, at least two turns of the 128-row
+pair pipeline along K and enough column groups for 24 waves of CTA
+pairs at one row block per expert. When the down projection uses
+a single CTA instead, it can share the same activation tile across
+256 output columns and keep both accumulators. This path requires
+a schedule that permits launch overlap, full column groups, the same
+minimum K and wave count, and no extra L2 prefetch. Disabling PDL
+serializes the launches even when this tile layout is retained.
 
 Long batches use the same packed scales and choose between indices
 and copied rows to limit repeated gathers. A weight-major pair splits
 the live rows. When scale rows fill whole 16-byte vectors, these pairs
 can gather over more column tiles before switching to copies.
+With independent reduction and all experts local, an indexed, single-CTA
+gated projection can prefer early eviction of weights used by just one
+row block. Neighboring blocks of the same expert keep normal L2 priority.
 When the local scale volume
 is large enough and each scale row contains whole 16-byte groups, a
 separate pass uses the routed token indices to pack scales with
@@ -75,7 +105,29 @@ blocks with one wider accumulator. This uses the existing 256-row
 padding in the scatter kernel. A token-major first projection with
 this padding also allows a wide weight-major down projection. Both
 tile widths support gathered and staged activations, both finalize
-modes and the same weight view.
+modes and the same weight view. When both weight-major projections
+choose the width on device, the workspace holds at least one pair
+per expert on average. If the actual pairs fit this bound, the same
+padding budget applies as for a wide plan.
+
+ReLU2 already bounds the extra padding when pairing the first
+projection. With independent reduction and all experts local, its
+weight-major down pairs can consume both 128-row halves together,
+including for a partial final projection tile. Below the static pairing
+threshold, both finalize modes can use the scatter's row counts to pair
+rows for the weight-major down projection. The extra half-tiles must
+fit the workspace and add at most one block per 32 blocks of 128 rows.
+With separate reduction the token-major ReLU2 up projection pairs its
+CTAs as well. With fused reduction it uses one CTA per 128 rows with
+either padding. This path requires enough work to cover the extra
+down launch.
+
+With PDL enabled, a gated, single-CTA token-major gate/up projection
+can overlap its last tiles with weight loads for a weight-major down
+pair. This requires independent reduction, a fixed grid of 128-row
+tiles and a down K dimension that fits in two turns of the load
+pipeline. Both CTAs can preload weights and their scales from the
+scatter tile list. They wait for gate/up before reading its outputs.
 
 On gated batches with enough padding, a weight-major pair can pay for
 its scale exchange even with a shorter K loop. In that range the graph

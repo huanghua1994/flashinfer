@@ -23,7 +23,9 @@ Inline PTX: ``HANDWRITTEN_PTX.md`` [P4].
 Long batches (``vec=8``, ``reduce_shape``): each thread takes 8 columns with one 16-byte
 ``cute.arch.load`` per route, and the 8 routed rows and weights are read with two 16-byte loads
 each. No inline PTX; the same per-element arithmetic, so both forms give the same output. ``reduce_shape`` uses the
-4-column P4 form below 2048 tokens.
+4-column masked form below 2048 tokens. Long grouped MX reductions can instead use one warp per
+512 columns: each lane reads 16 BF16 values per route from the aligned workspace and writes
+two 16-byte vectors. The caller's output may only be 16-byte aligned.
 """
 
 import cutlass
@@ -105,7 +107,7 @@ class ReduceRoutes:
         num_warps: Warps per CTA (block / (32 vec)).
         inverse: Rows come from ``inverse[t * topk + s]``; else row ``t * topk + s``.
         launch_pdl: ``griddepcontrol.launch_dependents`` and ``wait`` after the index loads.
-        vec: Columns per thread: 4 (P4 loads) or 8 (16-byte interface loads).
+        vec: Columns per thread: 4 (masked loads), 8 or 16 (16- or 32-byte aligned input loads).
         clear: CTA (0, 0) zeroes ``clear`` Int32 at ``clr_ptr`` after the wait: the expert route counts of
             ``SelectExperts(ranks=True)`` (read by the scatter, long done), ready for the next call.
         prefetch_weights: The direct gate/up has waited for the routing weights before triggering down.
@@ -129,7 +131,7 @@ class ReduceRoutes:
         # even and odd slots form two chains of topk / 2 routes; an odd topk gives the even chain one route more
         # (topk 1: the even chain alone)
         assert topk >= 1, f"topk {topk}"
-        assert vec in (4, 8) and block == 32 * vec * num_warps and h % block == 0
+        assert vec in (4, 8, 16) and block == 32 * vec * num_warps and h % block == 0
         assert h % 256 == 0, f"H {h}"  # the row offset's H / 256
         self.h, self.topk, self.block, self.num_warps = h, topk, block, num_warps
         self.inverse, self.launch_pdl, self.vec = inverse, launch_pdl, vec
@@ -173,7 +175,7 @@ class ReduceRoutes:
         tidx, _, _ = cute.arch.thread_idx()
         first = token * T
         V = self.vec
-        wide = V == 8
+        wide = V >= 8
         if cutlass.const_expr(self.inverse and wide and T % 4 == 0):
             rows = []
             for q in cutlass.range_constexpr(T // 4):
@@ -215,14 +217,14 @@ class ReduceRoutes:
             # passes 2^31 only for a routed buffer over 2^31 * 512 bytes = 1 TiB (rows * H passed it at 4 GiB)
             addr = xb + Int64(rows[s] * (H // 256)) * 512 + colb
             if cutlass.const_expr(wide):
-                words = cute.make_rmem_tensor((4,), Uint32)
+                words = cute.make_rmem_tensor((V // 2,), Uint32)
                 words.store(
                     cute.TensorSSA(
                         cute.arch.load(
-                            cute.make_ptr(Uint32, addr, GMEM, assumed_align=16),
-                            ir.VectorType.get([4], Uint32.mlir_type),
+                            cute.make_ptr(Uint32, addr, GMEM, assumed_align=2 * V),
+                            ir.VectorType.get([V // 2], Uint32.mlir_type),
                         ),
-                        (4,),
+                        (V // 2,),
                         Uint32,
                     )
                 )
@@ -265,13 +267,16 @@ class ReduceRoutes:
             else:
                 y = cute.arch.add_packed_f32x2(chains[0], chains[1], rnd="rn")
             out.append(cvt_bf16x2(y[0], y[1], packed=True))
-        r = cute.make_rmem_tensor((V // 2,), Uint32)
-        for i in cutlass.range_constexpr(V // 2):
-            r[i] = out[i]
-        dst = cute.make_ptr(
-            Uint32,
-            y_ptr.toint() + (Int64(token) * H + col) * 2,
-            GMEM,
-            assumed_align=2 * V,
-        )
-        cute.arch.store(dst, r.load().ir_value())
+        # Limit the store itself to the output alignment, even for a wider input load.
+        width = min(V, 8)
+        for start in cutlass.range_constexpr(0, V, width):
+            r = cute.make_rmem_tensor((width // 2,), Uint32)
+            for i in cutlass.range_constexpr(width // 2):
+                r[i] = out[start // 2 + i]
+            dst = cute.make_ptr(
+                Uint32,
+                y_ptr.toint() + (Int64(token) * H + col + start) * 2,
+                GMEM,
+                assumed_align=2 * width,
+            )
+            cute.arch.store(dst, r.load().ir_value())
