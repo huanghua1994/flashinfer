@@ -1051,6 +1051,67 @@ def test_mx_short_pair_columns(e, m, h, inter, fused, wide, wpair):
     assert up.trigger_early == (not fused and not wide)
 
 
+def test_mx_gate_column_budget():
+    """Use whole column groups and count work in CTA pairs."""
+    from flashinfer.experimental.firefly.schedule import mx_column_pairs
+
+    assert not mx_column_pairs(4096, 227, 152)
+    assert mx_column_pairs(4096, 228, 152)
+    assert not mx_column_pairs(4352, 256, 152)
+
+
+@pytest.mark.parametrize(
+    "e,local,inter,fused,pdl,share",
+    [
+        (192, None, 2048, False, True, False),
+        (256, None, 1920, False, True, False),
+        (256, None, 2048, False, False, True),
+        (256, None, 2304, False, True, True),
+        (256, None, 2304, True, False, True),
+        (256, None, 2048, True, True, True),
+        (512, 256, 2048, False, True, False),
+    ],
+)
+def test_mx_gate_columns(e, local, inter, fused, pdl, share):
+    """Replay the indexed gate/up with full and partial expert sets."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        e, 4 * e, 4096, inter, fused, pdl, paired=True, topk=8, local=local
+    )
+    up, _ = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.mx_pair_columns == share
+    assert up.wslots == 1 + share and up.acc_stages == 2
+    if share:
+        assert up.evict_weights and up.split_columns and up.D == 8
+        assert up.cta_bm * up.wslots == up.bm
+
+
+@pytest.mark.parametrize(
+    "e,m,h,inter,fused,pdl,local,evict",
+    [
+        (256, 1792, 5120, 2048, True, False, None, False),
+        (256, 2048, 5376, 2048, False, True, None, True),
+        (256, 3072, 4096, 2304, False, False, None, True),
+        (256, 3073, 4096, 2304, False, False, None, False),
+        (256, 2048, 5120, 2176, False, True, None, True),
+        (192, 1536, 5120, 2048, False, True, None, True),
+        (512, 4096, 5120, 2048, False, True, 256, False),
+    ],
+)
+def test_mx_pair_weight_eviction(e, m, h, inter, fused, pdl, local, evict):
+    """Keep weights shared by adjacent blocks on fixed indexed pairs."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        e, m, h, inter, fused, pdl, paired=False, topk=8, local=local
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.wm2 and up.bm == 128 and not up.check_rows
+    assert up.evict_single == evict and not down.evict_single
+    assert not up.mx_pair_columns and up.acc_stages == 2
+
+
 @pytest.mark.parametrize("topk,vec", [(4, 8), (5, 16), (8, 16), (10, 8)])
 def test_mx_reduce_width(topk, vec):
     """Replay with skipped routes and an output aligned to 16 bytes only."""
@@ -1099,6 +1160,21 @@ def test_mx_paired_gather(fused, pdl, gated):
     assert not up.launch_pdl
     assert up.trigger_early == (gated and not fused)
     assert use_pdl(down) == (pdl and gated)
+    if not gated:
+        assert up.mx_pair_columns and not up.evict_weights
+        assert up.cta_bm * up.wslots == up.bm
+
+
+@pytest.mark.parametrize("e,h,inter", [(192, 4096, 4096), (448, 2048, 4352)])
+def test_mx_gate_column_relu_fallback(e, h, inter):
+    """Keep one weight slot with too few groups or a partial group."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        e, 8 * e, h, inter, False, True, paired=True, gated=False
+    )
+    up, _ = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.wm2 and up.wslots == 1 and not up.evict_weights
 
 
 def test_mx_gather_work_budget():
@@ -1269,23 +1345,34 @@ def _repeated_weights(e, h, inter, gated):
 
 
 @pytest.mark.parametrize(
-    "gated,fused,inter,m",
+    "gated,fused,h,inter,m",
     [
-        (True, False, 2048, 8192),
-        (True, True, 2048, 8192),
-        (True, False, 2048, 8960),
-        (True, True, 2048, 8960),
-        (False, False, 2048, 15360),
-        (False, False, 2432, 15360),
-        (False, True, 3200, 15360),
-        (False, True, 3328, 15360),
+        (True, False, 5120, 2048, 8192),
+        (True, True, 5120, 2048, 8192),
+        (True, False, 5120, 2048, 8960),
+        (True, True, 5120, 2048, 8960),
+        (True, True, 4096, 2304, 8192),
+        (True, False, 4096, 2304, 16384),
+        (True, False, 5120, 2048, 12288),
+        (True, True, 5120, 2048, 12288),
+        (True, False, 5120, 2048, 16384),
+        (True, False, 5376, 2048, 16384),
+        (True, True, 5376, 2048, 8192),
+        (True, False, 5120, 2432, 8192),
+        (True, False, 5120, 4352, 8192),
+        (True, True, 5120, 2432, 8192),
+        (True, True, 5120, 4352, 8192),
+        (False, False, 1280, 2048, 15360),
+        (False, False, 1280, 2432, 15360),
+        (False, True, 1280, 3200, 15360),
+        (False, True, 1280, 3328, 15360),
     ],
 )
-def test_mx_row_width_replay(gated, fused, inter, m):
+def test_mx_row_width_replay(gated, fused, h, inter, m):
     """Keep output, inverse and scale rows aligned as the grid width changes."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
-    e, h = (256, 5120) if gated else (384, 1280)
+    e = 256 if gated else 384
     ops = _check_routed_scales(
         e, m, h, inter, fused, pdl=True, paired=False, gated=gated, check_rows=True
     )
@@ -1301,7 +1388,39 @@ def test_mx_row_width_replay(gated, fused, inter, m):
         assert [op.pair_rows for op in gemms] == [128, 256, 128, 256]
         assert [op.token_major for op in gemms] == [not gated, not gated, False, False]
         assert [op.two_cta for op in gemms] == [gated, True, True, True]
+    if gated:
+        share = inter % 256 == 0 and inter <= 4096
+        assert [op.mx_pair_columns for op in gemms[:2]] == [share, False]
+        assert gemms[0].acc_stages == (1 if share else 2)
+        if share:
+            assert 0 < gemms[0].lead_k < gemms[0].stages
+        else:
+            assert gemms[0].lead_k == 0
+        down = share and not fused and h % 512 == 0
+        assert [op.mx_pair_columns for op in gemms[2:]] == [down, False]
+        assert [op.lead_k for op in gemms[1:]] == [0, int(down), 0]
     assert all(not op.launch_pdl and not op.trigger_early for op in gemms)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("h", [5120, 5376])
+@pytest.mark.parametrize("pdl", [False, True])
+def test_mx_fixed_row_order(h, pdl, fused):
+    """Keep tail placement on a single grid at seven tiles per expert."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+    from flashinfer.experimental.firefly.placement import OrderExperts
+
+    e, topk = 60, 4
+    m = 7 * 128 * e // topk
+    ops = _check_routed_scales(
+        e, m, h, 2048, fused, pdl, paired=False, topk=topk, fixed_order=True
+    )
+    assert sum(isinstance(op, OrderExperts) for op in ops) == 1
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert not (up.check_rows or down.check_rows)
+    assert up.mx_pair_columns and up.lead_k == 4
+    assert not down.mx_pair_columns and down.acc_stages == 2
+    assert up.row_blocks == down.row_blocks == 1
 
 
 def _check_routed_scales(
@@ -1318,6 +1437,7 @@ def _check_routed_scales(
     topk=4,
     out=None,
     pair_columns=False,
+    fixed_order=False,
 ):
     from flashinfer.experimental.firefly import moe
 
@@ -1343,7 +1463,8 @@ def _check_routed_scales(
         assert layer._sizes(m)["q"] == 4 * g["rows"]
     else:
         assert g["long"]
-        assert g["gather_input"] == (layer.N1 <= 16 * 256 or g["wm_gu"])
+        passes = 32 if g["wm_gu"] and layer.mx_vector_scales else 16
+        assert g["gather_input"] == (passes * 256 >= layer.N1)
     weights = _repeated_weights(e, h, inter, gated)
     q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
     sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
@@ -1360,23 +1481,50 @@ def _check_routed_scales(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             out = layer(q, sf, None, weights, **route)
-        counts = torch.tensor([31, 32, 33, 63, 64, 65], device="cuda")
+        sizes = [31, 32, 33, 63, 64, 65]
+        if fixed_order:
+            assert g["order_experts"]
+            assert not g["check_rows"] and g["pad"] == 128
+            below = layer._geometry(m - 1)
+            assert below["check_rows"] and below["order_experts"]
+        inspect_rows = check_rows or fixed_order
+        if inspect_rows:
+            sizes += [1, 15, 16, 17, 127, 128, 129, 160, 161, 192, 193, 224, 225]
+            sizes += [255, 256, 257, 288, 308, 383, 384, 385, 513]
+        counts = torch.tensor(sizes, device="cuda")
         tails = torch.arange(len(counts), device="cuda").repeat_interleave(counts)
-        for shift in (-1, 0, 1, 2, 3, -1) if check_rows else (0, 1, 2, 3):
+        shifts = (-1, 0, 1, 2, 3, 4, -1) if inspect_rows else (0, 1, 2, 3)
+        if check_rows and gated and m * topk == 192 * e:
+            shifts += (-2, -3, -2, -1)
+        for shift in shifts:
             ids.copy_((row * shift + slot) % e)
-            if shift == -1 and m * topk == 128 * e:
+            if shift in (-2, -3):
+                # Route the suffix to the first quarter of the experts.
+                # 64/576 rows give one unmatched block in two.
+                # 32/672 rows give exactly one in three.
+                ids.copy_((row + slot) % e)
+                ids[m // (3 if shift == -2 else 6) :].remainder_(e // 4)
+            elif shift == -1 and m * topk == 128 * e:
                 # Move one route for three eighths of the experts.
                 # The receivers each spill into their second block.
                 ids[: 3 * e // 8, 0].add_(e // 2).remainder_(e)
             elif shift == -1:
-                # One expert needs an empty second half. The rest pair.
-                ids[(ids == 0) & (row < m // 2)] = e
+                # Near two blocks per expert there is no padding
+                # budget left for an empty half. Keep the full pairs.
+                if m * topk < 256 * (e - 1):
+                    ids[(ids == 0) & (row < m // 2)] = e
             else:
                 ids[:, -1] = e
+            if shift == 1 and check_rows:
+                # Keep the narrow replay below one full block per expert.
+                ids[128 * e // topk :] = e
             if shift >= 2:
                 ids.fill_(e)
                 if shift == 2:
                     ids[: len(tails), 0] = tails
+                elif shift == 4:
+                    # One tile of rows leaves some CTA pairs idle.
+                    ids[:16, 0] = 0
             col = torch.arange(h // 32, device="cuda")
             sf.copy_(124 + (row + col + shift) % 7)
             sf[:, 1] = 127
@@ -1385,12 +1533,53 @@ def _check_routed_scales(
             # The index buffer can contain stale values in padding.
             layer.ws.bufs["q" if g["gather_input"] else "q2"].fill_(0x7F)
             layer.ws.bufs["sf"].fill_(255)
+            check_pad = not fused and g["order_experts"] and h % 512 == 0
+            if check_pad:
+                # Include holes left by redistributing the last two tiles.
+                dest = layer.ws.view("routed", (g["rows"] + 1, h), torch.bfloat16)[1:]
+                dest.fill_(-1024)
             graph.replay()
             if check_rows and shift in (-1, 1):
                 count = layer.ws.view("count", (2,), torch.int32)
                 assert count[1].item() == int(shift == -1)
                 assert count[0].item() == (256 if shift == -1 else 128) * e
+            if shift in (-2, -3):
+                count = layer.ws.view("count", (2,), torch.int32)
+                assert count[1].item() == int(shift == -3)
+                assert count[0].item() == (384 if shift == -3 else 256) * e
             valid = ids < e
+            if inspect_rows and g["order_experts"]:
+                # Check the device order after replay, including tied
+                # counts, empty experts and changing row widths.
+                totals = torch.bincount(ids[valid].long(), minlength=e)
+                order = layer.ws.view("tbase", (e,), torch.int32)
+                assert torch.equal(order, totals.argsort(stable=True))
+                count = layer.ws.view("count", (2 if check_rows else 1,), torch.int32)
+                width = 256 if check_rows and count[1].item() else 128
+                blocks = ((totals[order] + width - 1) // width) * (width // 128)
+                owners = order.repeat_interleave(blocks)
+                table = layer.ws.view("experts", (g["tiles"],), torch.int32)
+                assert count[0].item() == owners.numel() * 128
+                assert torch.equal(table[: owners.numel()], owners)
+                if shift == 2:
+                    # Exercise all gap sizes as well as the per-route
+                    # copy path, which keeps routes contiguous.
+                    assert width == 128
+                    padded = blocks * 128
+                    ends = padded.cumsum(0)
+                    slack = padded - totals[order]
+                    gaps = (slack // 32) * 16
+                    gaps[blocks < 2] = 0
+                    if h % 512:
+                        gaps.zero_()
+                    else:
+                        assert set(gaps.tolist()) == {0, 16, 32, 48}
+                    limits = (ends - slack + gaps).repeat_interleave(blocks)
+                    n = owners.numel()
+                    actual = layer.ws.view("limits", (g["tiles"],), torch.int32)
+                    penultimate = (ends[gaps > 0] // 128) - 2
+                    limits[penultimate] = ends[gaps > 0] - 128 - gaps[gaps > 0]
+                    assert torch.equal(actual[:n], limits)
             value = torch.exp2(sf[:, :1].float() - 127) * q[:, :1].float()
             expected = 32 * value if gated else value.relu().square()
             expected *= valid.sum(dim=1, keepdim=True)
@@ -1398,7 +1587,34 @@ def _check_routed_scales(
             inv = layer.ws.view("inverse", (m, topk), torch.int32)
             assert (inv[~valid] == -1).all()
             routed = inv[valid].long()
+            if not paired and g["wm_gu"]:
+                # The limit can extend to the end of the expert. Check
+                # the rows the selected grid actually issues, including
+                # any gap between its last two tiles.
+                count = layer.ws.view(
+                    "count", (2 if g["check_rows"] else 1,), torch.int32
+                )
+                wide = count[1].item() if g["check_rows"] else g["mx_wide"]
+                width = 256 if wide else 128
+                rows = count[0].item()
+                assert 0 <= rows <= g["rows"] and rows % width == 0
+                starts = torch.arange(0, rows, width, device="cuda")
+                ends = layer.ws.view("limits", (g["tiles"],), torch.int32)
+                live = (ends[starts // 128] - starts).clamp_max(width)
+                assert (live > 0).all()
+                assert torch.equal(torch.bincount(routed // width), live)
+                experts = layer.ws.view("experts", (g["tiles"],), torch.int32)
+                assert torch.equal(experts[routed // 128], ids[valid])
+            if check_pad:
+                padding = torch.ones(g["rows"], device="cuda", dtype=torch.bool)
+                padding[routed] = False
+                assert (dest[padding] == -1024).all()
             tokens = row.expand_as(ids)[valid]
+            if inspect_rows and g["order_experts"]:
+                assert torch.equal(owners[routed // 128], ids[valid])
+                assert routed.unique().numel() == routed.numel()
+                if shift == 2:
+                    assert (routed < limits[routed // 128]).all()
             if g["gather_input"]:
                 indices = layer.ws.view("q", (g["rows"],), torch.int32)
                 assert torch.equal(indices[routed], tokens.int())

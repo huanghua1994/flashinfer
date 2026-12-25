@@ -64,6 +64,14 @@ scatter to finish, then lets a single-CTA down projection prefetch
 weights. The down projection waits for gate/up to finish before reading
 intermediate activations or their scales.
 
+With all experts local, a paired 64-row gather shares its
+activation across 512 gate/up columns when the projection consists
+of full 512-column groups and has at least 24 waves of CTA pairs
+at one row block per expert. Each writeback warpgroup handles one
+weight slot across all rows. Both accumulator stages remain available.
+Only gated projections prefer early eviction of the weights on
+the last row block of each expert.
+
 With fused reduction the gated 64-row path keeps a single CTA for
 the down projection. With independent reduction and all experts local,
 a paired gated gather can also share the down input across 512
@@ -84,7 +92,10 @@ the live rows. When scale rows fill whole 16-byte vectors, these pairs
 can gather over more column tiles before switching to copies.
 With independent reduction and all experts local, an indexed, single-CTA
 gated projection can prefer early eviction of weights used by just one
-row block. Neighboring blocks of the same expert keep normal L2 priority.
+row block. Indexed gated pairs with a fixed 128-row schedule use
+the same preference with independent reduction when all experts are local
+and the mean load fits in three quarters of a row block.
+Neighboring blocks of the same expert keep normal L2 priority.
 When the local scale volume
 is large enough and each scale row contains whole 16-byte groups, a
 separate pass uses the routed token indices to pack scales with
@@ -107,8 +118,35 @@ this padding also allows a wide weight-major down projection. Both
 tile widths support gathered and staged activations, both finalize
 modes and the same weight view. When both weight-major projections
 choose the width on device, the workspace holds at least one pair
-per expert on average. If the actual pairs fit this bound, the same
-padding budget applies as for a wide plan.
+per expert on average. Within that bound it can use the wide grid
+when at least half the blocks pair. Above it, at least two thirds
+must pair to offset the narrow grid's reuse across columns. The
+padding budget and workspace limit still apply.
+
+For these paired gated projections, an indexed gate/up with whole
+groups of 512 columns also enables expert ordering. At seven or more
+128-row tiles per expert on average the plan keeps this ordering but
+uses a fixed 128-row grid for each projection. The scatter places
+experts in order of increasing token count. This groups similar tails
+so that the static CTA pairs stay closer together in the weight stream.
+When scatter writes only indices, it also balances the last two
+128-row tiles of each expert by moving groups of 16 rows to the
+last tile. This preserves the MMA count and the padded size. Each
+tile has its own live limit, including the gap in the preceding tile.
+
+The 128-row gate/up tile reuses its activations across two column
+groups. With on-device row selection, separate reduction and whole
+groups of 512 columns, the down projection does the same. The fixed
+high-density down grid keeps two accumulators for 256 columns to
+overlap writes of full tiles. With 512 columns, the first group
+alternates between two accumulator slices so it can begin the next
+tile while the epilogue
+reads the previous one. The second group waits for release, then
+catches up using the same resident input stages. The 256-row tile
+still reuses weights across both row blocks. With separate reduction,
+the weight-major down projection writes each 128-row block in groups
+of 16. It skips empty groups and checks individual rows only in the
+last partial group.
 
 ReLU2 already bounds the extra padding when pairing the first
 projection. With independent reduction and all experts local, its

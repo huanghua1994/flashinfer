@@ -646,7 +646,16 @@ class ScatterChunks:
         mx_gather=False,
         check_rows=False,
         token_major_up=False,
+        order_experts=False,
     ):
+        if order_experts and not (
+            mx
+            and mx_gather
+            and not (pairs or token_major_up)
+            and (check_rows or pad_m == 128)
+        ):
+            raise ValueError("Expert order requires a paired indexed MX gate/up")
+        self.order_experts = order_experts
         if check_rows:
             assert mx and not pairs
             self.check_rows = True
@@ -658,6 +667,7 @@ class ScatterChunks:
             self.mx = True
             self.mx_gather = mx_gather
             self.index_only = mx_gather and block_scales
+        self.balance_rows = order_experts and self.index_only
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
@@ -756,6 +766,8 @@ class ScatterChunks:
             start: cute.struct.MemRange[
                 Int32, self.E
             ]  # first row of the expert's routes in this chunk
+            order: cute.struct.MemRange[Int32, self.E if self.order_experts else 0]
+            cut: cute.struct.MemRange[Int32, self.E if self.balance_rows else 0]
             end: cute.struct.MemRange[Int32, self.E]  # end of the expert's padded rows
             lim: cute.struct.MemRange[Int32, self.E]  # end of the expert's routes
             rows: cute.struct.MemRange[Int32, self.chunk]
@@ -877,7 +889,17 @@ class ScatterChunks:
                     ),
                     Float32,
                 )
-        e = cutlass.min(t, E - 1)
+        # Scan in rank order, but keep the route lookup and weight
+        # indices in the original expert numbering.
+        expert = t
+        if cutlass.const_expr(self.order_experts):
+            order_s = st.order.get_tensor(cute.make_layout(E))
+            if cutlass.const_expr(self.balance_rows):
+                cut_s = st.cut.get_tensor(cute.make_layout(E))
+            if t < E:
+                expert = cute.make_tensor(pairs_ptr, cute.make_layout(E))[t]
+                order_s[t] = expert
+        e = cutlass.min(expert, E - 1)
         tot = partial[nch * E + e]
         off = partial[c * E + e]
         if cutlass.const_expr(self.totals_first):
@@ -901,7 +923,7 @@ class ScatterChunks:
         v = pad
         if cutlass.const_expr(self.check_rows):
             # Count 128-row tiles and odd tails in one prefix sum.
-            # mx_check_rows bounds both fields so no carry crosses them.
+            # mx_row_candidates bounds both fields so no carry crosses them.
             ntiles = pad // BM
             odd = ntiles & 1
             v = ntiles + (odd << 16)
@@ -960,30 +982,26 @@ class ScatterChunks:
             # full. Limit this extra work to one tile in thirty-two.
             wide = 32 * singles <= blocks
             if cutlass.const_expr(not self.token_major_up):
-                # Weight-major pairs trim the MMA to live rows. Charge
-                # half a tile per unmatched block. Keep a wide plan
-                # if half the blocks still pair. To widen a narrow
-                # plan, require two thirds and leave another eighth
-                # for single-buffer writeback.
-                prefer_wide = self.pad_m == 2 * BM
-                budget = BM if prefer_wide else 7 * BM // 8
-                divisor = 2 if prefer_wide else 3
-                wide = (divisor * singles <= blocks) & (
+                # Each unmatched block still costs half a tile. Require
+                # two thirds of the blocks to pair before giving up the
+                # narrow grid's reuse across output columns.
+                budget = BM if self.pad_m == 2 * BM else 7 * BM // 8
+                wide = (3 * singles <= blocks) & (
                     routes + (BM // 2) * singles <= budget * blocks
                 )
             if cutlass.const_expr(self.pad_m == BM):
                 # Stay within the original workspace, even on replay.
                 capacity = (routes + (BM - 1) * (E + 1)) // BM
                 wide = wide & (blocks + singles <= capacity)
-                if cutlass.const_expr(not self.token_major_up):
-                    # The weight-major workspace also fits one pair
-                    # per expert on average. Within that allocation
-                    # use the same budget as a statically wide plan.
-                    wide = wide | (
-                        (blocks + singles <= 2 * E)
-                        & (2 * singles <= blocks)
-                        & (routes + (BM // 2) * singles <= BM * blocks)
-                    )
+            if cutlass.const_expr(not self.token_major_up):
+                # With at most one pair per expert on average, half
+                # the blocks pairing is enough. Both plans reserve
+                # this many rows for a weight-major gate/up.
+                wide = wide | (
+                    (blocks + singles <= 2 * E)
+                    & (2 * singles <= blocks)
+                    & (routes + (BM // 2) * singles <= BM * blocks)
+                )
             pad = pad + Int32(cutlass.select_(wide, odd * BM, Int32(0)))
             total = (blocks + Int32(cutlass.select_(wide, singles, Int32(0)))) * BM
         if t < E:
@@ -994,8 +1012,19 @@ class ScatterChunks:
                 extra = Int32(cutlass.select_(wide, end >> 16, Int32(0)))
                 end = ((end & 65535) + extra) * BM
             end_s[t] = end
-            lim_s[t] = end - pad + tot
-            start_s[t] = end - pad + off
+            limit = end - pad + tot
+            if cutlass.const_expr(self.balance_rows):
+                # Split the last two narrow tiles more evenly to limit
+                # drift between CTA pairs. Moving whole 16-row groups
+                # preserves the total MMA work and the padded extent.
+                move = pad >= 2 * BM
+                if cutlass.const_expr(self.check_rows):
+                    move = move & (~wide)
+                gap = Int32(cutlass.select_(move, (pad - tot) // 32 * 16, 0))
+                cut_s[expert] = end - BM - gap
+                limit += gap
+            lim_s[t] = limit
+            start_s[expert] = end - pad + off
         if b == 0:
             if t == 0:
                 cute.make_tensor(
@@ -1051,6 +1080,11 @@ class ScatterChunks:
                 )
                 if cutlass.const_expr(self.index_only):
                     if wrow >= 0:
+                        if cutlass.const_expr(self.balance_rows):
+                            # Shift the suffix to start on the next tile.
+                            cut = cut_s[mv]
+                            gap = (-cut) & (BM - 1)
+                            wrow += Int32(cutlass.select_(wrow >= cut, gap, 0))
                         offset = Int64(wrow) * 4
                         src = Uint32((first + t) // T)
                         st_u32(q_ptr.toint() + offset, src)
@@ -1092,7 +1126,10 @@ class ScatterChunks:
                     j = E // 32
                     ej = cutlass.min(lane + 32 * j, E - 1)
                     cnt = cnt + Int32((lane + 32 * j < E) & (end_s[ej] <= tile * BM))
-                owner = cute.arch.warp_redux_sync(cnt, "add")
+                slot = cute.arch.warp_redux_sync(cnt, "add")
+                owner = slot
+                if cutlass.const_expr(self.order_experts):
+                    owner = order_s[slot]
                 if lane == 0:
                     cute.make_tensor(
                         cute.make_ptr(
@@ -1103,6 +1140,12 @@ class ScatterChunks:
                         ),
                         cute.make_layout(1),
                     )[0] = owner
+                    tile_limit = lim_s[slot]
+                    if cutlass.const_expr(self.balance_rows):
+                        cut = cut_s[owner]
+                        # Only a cut strictly inside the tile shortens it.
+                        inside = (tile * BM < cut) & (cut < (tile + 1) * BM)
+                        tile_limit = Int32(cutlass.select_(inside, cut, tile_limit))
                     cute.make_tensor(
                         cute.make_ptr(
                             Int32,
@@ -1111,7 +1154,7 @@ class ScatterChunks:
                             assumed_align=4,
                         ),
                         cute.make_layout(1),
-                    )[0] = lim_s[owner]
+                    )[0] = tile_limit
                 tile += nb
         if cutlass.const_expr(self.pairs):
             # pair tiles q = b, b + grid, ...: owner = experts whose pair tiles end at or before q

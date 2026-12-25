@@ -108,7 +108,7 @@ from cutlass.cute.runtime import make_ptr
 from .activation import ReLU2, SwiGLU, as_activation, is_gated
 from .direct import DirectGemm, make_direct_descriptors
 from .gemm import GroupedGemm, MaxnregPatchUnused
-from .placement import ScanCounts
+from .placement import OrderExperts, ScanCounts
 from .quantize import RouteInput
 from .reduce import ReduceRoutes, reduce_shape
 from .router import SelectExperts
@@ -127,6 +127,7 @@ from .schedule import (
     gate_up_4th_stage,
     rotate_w256,
     direct_mx_stages,
+    mx_column_pairs,
     mx_gather_32,
     mx_gather_down,
     mx_gather_pairs,
@@ -136,7 +137,7 @@ from .schedule import (
     mx_relu_tiles,
     mx_trim_down,
     mx_weight_pairs,
-    mx_check_rows,
+    mx_row_candidates,
     mx_wide_rows,
     select_schedule,
     sf_gather_mode,
@@ -947,17 +948,21 @@ class CuteMoE:
         # Both projections consume the row table chosen by scatter.
         # A token-major gate/up uses one CTA per 128 rows, pairing the
         # CTAs only for separate reduction with a 256-row down tile.
-        check_rows = (
+        schedule_rows = (
             self.mx
             and long
             and wm_dn
             and not (two or dpair or check_density)
             and self.E_total == E
             and (wm_gu or not self.gated)
-            and mx_check_rows(
+            and mx_row_candidates(
                 m, T, E, H, self.I, self.sms, self.cta_smem, wm_gu, self.fused_finalize
             )
         )
+        # With seven full tiles per expert, even one extra tile per
+        # expert cannot reduce the density below seven eighths.
+        # Keep expert ordering without launching alternate grids.
+        check_rows = schedule_rows and m * T < 7 * 128 * E
         pad = 2 * bm if (two and not tbl) or mx_wide else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         if check_rows and wm_gu:
@@ -969,12 +974,13 @@ class CuteMoE:
         # twice as many gathers when scale rows fill whole vectors
         # and the packed weight stride spans whole promotion units.
         passes = 32 if wm_gu and self.mx_vector_scales else 16
+        gather_input = (
+            (not self.mx or cdiv(N1, s.gate_up.block_n) <= passes) if long else wm_gu
+        )
         g.update(
             bm=bm,
             long=long,
-            gather_input=(not self.mx or cdiv(N1, s.gate_up.block_n) <= passes)
-            if long
-            else wm_gu,
+            gather_input=gather_input,
             two=two,
             w256=w256,
             tbl=tbl,
@@ -990,6 +996,9 @@ class CuteMoE:
             wm_gu=wm_gu,
             check_density=check_density,
             check_rows=check_rows,
+            # Group similar tails to limit how far the static CTA pairs
+            # drift apart when processing two column groups per tile.
+            order_experts=schedule_rows and wm_gu and gather_input and N1 % 512 == 0,
             mx_wide=mx_wide,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -1632,6 +1641,20 @@ class CuteMoE:
         if long and not atomic_offsets(m, long):
             op = ScanCounts(E, pair_experts=self.mx)
             self._add(pl, op, [_ptr(v.partial, I32), I32(g["chunks"])], stream)
+        table = v.pairs
+        if g["order_experts"]:
+            # Long indexed batches need neither the per-tile placement
+            # buffer nor a pair table. Reuse the former for the order.
+            assert self.E_total == E and g["tiles"] >= E
+            assert not (c.place or c.ns or g["ptab"])
+            table = self.ws.view("tbase", (E,), torch.int32)
+            row = 0 if atomic_offsets(m, long) else g["chunks"]
+            self._add(
+                pl,
+                OrderExperts(E),
+                [_ptr(v.partial, I32), _ptr(table, I32, 4), I32(row)],
+                stream,
+            )
         # Each scattered scale word touches its own 32-byte sector.
         # With indexed input the coalesced pass also removes the row-copy
         # warps from scatter, so it pays off at half the local volume.
@@ -1671,6 +1694,7 @@ class CuteMoE:
                 totals_first=atomic_offsets(m, long),
                 check_rows=g["check_rows"],
                 token_major_up=not g["wm_gu"],
+                order_experts=g["order_experts"],
                 mx=self.mx,
             )
         else:
@@ -1714,9 +1738,7 @@ class CuteMoE:
                     _ptr(v.rwt, F32, 4),
                     _arg("out", BF16),
                 ]
-                + (
-                    [_ptr(v.pairs, I32, 4)] if long else []
-                )  # ScatterChunks: the pair tiles
+                + ([_ptr(table, I32, 4)] if long else [])
                 + [I32(m)],
                 stream,
             )
@@ -1843,6 +1865,14 @@ class CuteMoE:
             )
             if g["wm_gu"]:
                 gu = gu._replace(block_n=128, block_k=128)
+                short_pair = (
+                    not long
+                    and g["gather_input"]
+                    and bm == 64
+                    and self.E_total == E
+                    and mx_column_pairs(N1, E, self.sms)
+                )
+                long_pair = g["order_experts"] and not g["mx_wide"]
                 gkw.update(
                     token_major=False,
                     two_cta=True,
@@ -1850,30 +1880,47 @@ class CuteMoE:
                     # On short batches Scatter has finished the row table.
                     # Let a single-CTA down projection prefetch its weights.
                     trigger_early=pdl and not (fused or g["wm_dn"]),
-                    acc_stages=1 if g["mx_wide"] else 2,
+                    acc_stages=1 if g["mx_wide"] or long_pair else 2,
                     mx_wide=g["mx_wide"],
-                    # Favor activation reuse for lightly filled gated
-                    # tiles when the projection does not expand the input.
+                    mx_pair_columns=short_pair or long_pair,
+                    mx_overlap_columns=long_pair,
+                    # Leave room for activation reuse across column
+                    # groups, including wider groups on expanding tiles.
                     evict_weights=self.gated
-                    and N1 <= H
-                    and (not long or g["check_density"]),
+                    and (short_pair or (N1 <= H and (not long or g["check_density"]))),
                 )
             if long and not g["wm_gu"]:
                 # A single CTA can use the native descriptor without a
                 # per-CTA copy. Keep the larger L2 promotion for pairs.
                 gkw["w_l2_256"] = two
-                if (
-                    self.gated
-                    and g["gather_input"]
-                    and self.E_total == E
-                    and not (two or fused or gu_ev)
-                ):
-                    gkw["evict_single"] = True
             else:
                 gkw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, N1, H, self.sms
                 )
+            # On an indexed gate/up with separate reduction, retain
+            # shared weights for adjacent blocks. Fixed weight-major
+            # pairs use the down projection's quarter-tile slack.
+            if (
+                long
+                and not fused
+                and self.gated
+                and self.E_total == E
+                and g["gather_input"]
+                and not gkw["evict_weights"]
+                and (
+                    (not g["wm_gu"] and not two)
+                    or (
+                        g["wm_gu"]
+                        and not g["check_density"]
+                        and 4 * m * T <= 3 * bm * E
+                    )
+                )
+            ):
+                gkw["evict_single"] = True
             gu = self._mx_stages(N1, H, bm, gu, True, gkw)
+            if gkw.get("mx_pair_columns"):
+                # The paired gather already requires a longer K loop.
+                assert 2 * gu.stages * gu.block_k <= H
             return _GemmSpec(gu, gkw, False, "w1")
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
@@ -2036,7 +2083,9 @@ class CuteMoE:
                 )
             # Reuse one activation tile across two column pairs. The
             # short paired down already accounts for the setup cost.
-            # On long batches keep two accumulators at higher density.
+            # The sorted narrow grid starts the next tile early.
+            # At high density consecutive full tiles favor two
+            # accumulators to overlap the larger writeback.
             if (
                 self.gated
                 and not fused
@@ -2045,10 +2094,15 @@ class CuteMoE:
                 and not (two_rows or g["check_density"])
                 and self.E_total == E
                 and H % 512 == 0
-                and (not long or 4 * m * T <= 3 * bm * E)
+                and (
+                    not long
+                    or 4 * m * T <= 3 * bm * E
+                    or (g["check_rows"] and g["order_experts"])
+                )
             ):
                 acc = kw["acc_stages"] = 1
                 kw["mx_pair_columns"] = True
+                kw["mx_overlap_columns"] = g["check_rows"]
             elif (
                 not long
                 and self.gated

@@ -296,20 +296,26 @@ def _mx_pair_span(capacity):
     return stages * 128
 
 
-def mx_gather_down(m, topk, experts, h, i, sms, capacity, *, paired=True):
-    """Reuse a 64-row activation tile across two weight slots per CTA.
+def mx_column_pairs(n, experts, sms, *, paired=True):
+    """Amortize the loss of parallelism from two weight slots per CTA.
 
-    Require twice the paired pipeline span in K and 24 waves at one
-    block per expert. CTA pairs also give up a second accumulator
-    and launch overlap, so require more than three quarters fill.
+    Require complete column groups and 24 waves at one block per expert.
     """
     ctas = 2 if paired else 1
     columns = 256 * ctas
+    return n % columns == 0 and experts * (n // columns) >= 24 * (sms // ctas)
+
+
+def mx_gather_down(m, topk, experts, h, i, sms, capacity, *, paired=True):
+    """Share a 64-row down input across two slots after two pipeline turns.
+
+    CTA pairs also give up a second accumulator and launch overlap,
+    so require more than three quarters fill.
+    """
     return (
-        h % columns == 0
-        and (not paired or m * topk > 48 * experts)
+        (not paired or m * topk > 48 * experts)
         and i >= 2 * _mx_pair_span(capacity)
-        and experts * (h // columns) >= 24 * (sms // ctas)
+        and mx_column_pairs(h, experts, sms, paired=paired)
     )
 
 
@@ -334,8 +340,8 @@ def mx_weight_pairs(h, i, gated, fused, capacity, routes, experts):
     return gate_up, down, gate_up and check_density
 
 
-def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up, fused):
-    """Consider both row widths where extra launches are small relative to a GEMM.
+def mx_row_candidates(m, topk, experts, h, i, sms, capacity, weight_major_up, fused):
+    """Find batches large enough for row scheduling and expert ordering.
 
     Require enough waves to amortize the extra dispatches. With a
     token-major gate/up, the narrow down projection already needs a
@@ -351,9 +357,7 @@ def mx_check_rows(m, topk, experts, h, i, sms, capacity, weight_major_up, fused)
     if cdiv(routes, 256) * (width // 256) < waves * (sms // 2):
         return False
     if weight_major_up:
-        # At seven full tiles per expert, even an extra tile per
-        # expert cannot reduce the density below seven eighths.
-        return 128 * experts <= routes < 7 * 128 * experts
+        return 128 * experts <= routes
     # Below the static pairing threshold, let the actual number of
     # unmatched row blocks decide. Require two full pipeline turns
     # in the down projection to pay for the extra launches.

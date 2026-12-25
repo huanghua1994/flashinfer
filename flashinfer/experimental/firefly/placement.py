@@ -114,3 +114,37 @@ class ScanCounts:
             start = start + STEP
         if t < C:
             part[chunks * E + expert] = running
+
+
+class OrderExperts:
+    """Rank local experts by row count, breaking ties by expert index.
+
+    A warp compares one count with all the others. The table fits in
+    the scatter CTA, so each lane needs at most 32 comparisons.
+    """
+
+    def __init__(self, num_experts):
+        self.E = num_experts
+
+    @cute.jit
+    def __call__(self, partial: cute.Pointer, order: cute.Pointer, row: Int32, stream):
+        self.kernel(partial, order, row).launch(
+            grid=[self.E, 1, 1], block=[32, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, partial: cute.Pointer, order: cute.Pointer, row: Int32):
+        lane, _, _ = cute.arch.thread_idx()
+        e, _, _ = cute.arch.block_idx()
+        E = self.E
+        totals = _gtensor(partial)
+        indices = _gtensor(order)
+        count = totals[row * E + e]
+        before = Int32(0)
+        for j in cutlass.range_constexpr((E + 31) // 32):
+            i = j * 32 + lane
+            other = totals[row * E + cutlass.min(i, E - 1)]
+            before += Int32((i < E) & ((other < count) | ((other == count) & (i < e))))
+        rank = cute.arch.warp_redux_sync(before, "add")
+        if lane == 0:
+            indices[rank] = e
