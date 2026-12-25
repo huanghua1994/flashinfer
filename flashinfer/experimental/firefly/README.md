@@ -61,8 +61,10 @@ FP8 rows.
 
 With PDL and independent reduction, a paired 64-row gate/up waits for
 scatter to finish, then lets a single-CTA down projection prefetch
-weights. The down projection waits for gate/up to finish before reading
-intermediate activations or their scales.
+weights. A paired down projection can also prefetch when both projections
+share columns across two weight slots per CTA. Each rank loads alternating
+128-column blocks and their scales. The down projection waits for gate/up
+to finish before reading intermediate activations or their scales.
 
 With all experts local, a paired 64-row gather shares its
 activation across 512 gate/up columns when the projection consists
@@ -83,8 +85,10 @@ pairs at one row block per expert. When the down projection uses
 a single CTA instead, it can share the same activation tile across
 256 output columns and keep both accumulators. This path requires
 a schedule that permits launch overlap, full column groups, the same
-minimum K and wave count, and no extra L2 prefetch. Disabling PDL
-serializes the launches even when this tile layout is retained.
+minimum K and wave count, and no extra L2 prefetch. When both
+projections use two slots, the down projection assigns tiles
+round-robin to avoid waiting for tile claims in the load loop. Disabling
+PDL serializes the launches even when this tile layout is retained.
 
 Long batches use the same packed scales and choose between indices
 and copied rows to limit repeated gathers. A weight-major pair splits
@@ -96,6 +100,13 @@ row block. Indexed gated pairs with a fixed 128-row schedule use
 the same preference with independent reduction when all experts are local
 and the mean load fits in three quarters of a row block.
 Neighboring blocks of the same expert keep normal L2 priority.
+For an indexed single-CTA token-major gate/up feeding a single-CTA
+weight-major down projection with PDL and separate reduction, keep
+the last-use eviction preference for down weights beyond the usual
+token cutoff if the estimated working set fits in L2. Count the valid
+MXFP8 intermediate rows with their scales, the BF16 route outputs and
+the final BF16 result. This estimate favors retaining the outputs
+until reduction without assuming they will all stay resident.
 When the local scale volume
 is large enough and each scale row contains whole 16-byte groups, a
 separate pass uses the routed token indices to pack scales with

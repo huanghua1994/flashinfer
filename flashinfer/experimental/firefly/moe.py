@@ -133,6 +133,7 @@ from .schedule import (
     mx_gather_pairs,
     mx_long_pdl,
     mx_promote_weights,
+    mx_reduce_fits_l2,
     mx_relu_pairs,
     mx_relu_tiles,
     mx_trim_down,
@@ -412,6 +413,7 @@ class _Choices(NamedTuple):
     ns: bool  # no Scatter (place 1)
     sf_gather: int  # the gate/up's activation block scales (GroupedGemm x_sf_gather)
     count_active: bool = False  # publish nonempty experts for the down GEMM
+    short_columns: bool = False  # two gate/up weight slots per CTA
 
 
 class _GemmSpec(NamedTuple):
@@ -683,6 +685,7 @@ class CuteMoE:
             props.shared_memory_per_multiprocessor,
         )
         self.cta_smem = props.shared_memory_per_block_optin
+        self.l2_bytes = getattr(props, "L2_cache_size", 0)
         # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, ...), on top of SM100's; with two locality
         # domains (always on sm_107a) the die rules of the architecture for weights split on the dies' memory
         self.sm107 = (props.major, props.minor) == (10, 7)
@@ -1449,6 +1452,14 @@ class CuteMoE:
                 gu_claim = 0  # The two CTAs must visit the same tiles.
             if g["wm_dn"]:
                 dn_claim = 0
+            short_columns = (
+                not long
+                and g["wm_gu"]
+                and g["gather_input"]
+                and bm == 64
+                and self.E_total == E
+                and mx_column_pairs(N1, E, sms)
+            )
             # The gather warps bring each token's exponent bytes with the data.
             ns = bm <= 32
             # Count active experts only when both projections have enough
@@ -1472,6 +1483,7 @@ class CuteMoE:
                 ns,
                 2 if ns else 0,
                 count_active,
+                short_columns,
             )
         # short batches: SelectExperts ranks each route within its expert (atomics on ecount, zero on entry); the
         # Scatter (block_m 64) or the gate/up through eroute (block_m <= 32) turns ranks into rows; ReduceRoutes, or
@@ -1865,21 +1877,15 @@ class CuteMoE:
             )
             if g["wm_gu"]:
                 gu = gu._replace(block_n=128, block_k=128)
-                short_pair = (
-                    not long
-                    and g["gather_input"]
-                    and bm == 64
-                    and self.E_total == E
-                    and mx_column_pairs(N1, E, self.sms)
-                )
+                short_pair = c.short_columns
                 long_pair = g["order_experts"] and not g["mx_wide"]
                 gkw.update(
                     token_major=False,
                     two_cta=True,
                     launch_pdl=False,
-                    # On short batches Scatter has finished the row table.
-                    # Let a single-CTA down projection prefetch its weights.
-                    trigger_early=pdl and not (fused or g["wm_dn"]),
+                    # Scatter has published the row table. Down can load
+                    # weights while gate/up produces the activations.
+                    trigger_early=not fused and self._mx_short_down_pdl(b, c),
                     acc_stages=1 if g["mx_wide"] or long_pair else 2,
                     mx_wide=g["mx_wide"],
                     mx_pair_columns=short_pair or long_pair,
@@ -2062,7 +2068,7 @@ class CuteMoE:
                 mx=True,
                 mx_wide=g["mx_wide"],
                 check_rows=g["check_rows"],
-                launch_pdl=pdl and (long or not wm2),
+                launch_pdl=pdl if long else self._mx_short_down_pdl(b, c),
                 unit_a_gs=not fused,
                 fused_out=fused,
                 clear=E if fused and not long else 0,
@@ -2077,6 +2083,16 @@ class CuteMoE:
                 l2_tiles=down_l2_tiles(m, H, k2) if not (long or wm2) else 0,
                 acc_stages=acc,
             )
+            if (
+                long
+                and pdl
+                and self.gated
+                and not (fused or dp or wm2 or g["wm_gu"] or g["two"])
+                and self.E_total == E
+                and g["gather_input"]
+                and mx_reduce_fits_l2(m, T, H, k2, self.l2_bytes)
+            ):
+                kw["evict_weights"] = True
             if not long:
                 kw["w_l2_256"] = mx_promote_weights(
                     m, T, self.E_total, E, H, k2, self.sms
@@ -2086,20 +2102,7 @@ class CuteMoE:
             # The sorted narrow grid starts the next tile early.
             # At high density consecutive full tiles favor two
             # accumulators to overlap the larger writeback.
-            if (
-                self.gated
-                and not fused
-                and g["wm_gu"]
-                and wm2
-                and not (two_rows or g["check_density"])
-                and self.E_total == E
-                and H % 512 == 0
-                and (
-                    not long
-                    or 4 * m * T <= 3 * bm * E
-                    or (g["check_rows"] and g["order_experts"])
-                )
-            ):
+            if self._mx_down_columns(b):
                 acc = kw["acc_stages"] = 1
                 kw["mx_pair_columns"] = True
                 kw["mx_overlap_columns"] = g["check_rows"]
@@ -2115,10 +2118,11 @@ class CuteMoE:
                     m, T, E, H, k2, self.sms, self.cta_smem, paired=False
                 )
             ):
-                # Keep the same task threshold for dynamic scheduling.
-                # Halving it for wider tiles adds claims to nearly full
-                # row blocks with little load imbalance to recover.
                 kw["wpair"] = True
+                # Both projections share columns. Keep the load warp
+                # ahead of the two accumulators without claiming tiles.
+                if c.short_columns:
+                    kw["claim_tiles"] = 0
             dn = self._mx_stages(H, k2, bm, dn, False, kw)
             if (
                 bm == 16
@@ -2426,6 +2430,31 @@ class CuteMoE:
         t = self.ws.view("tmaps", (self.tmap_bytes,))
         second = op.launch_pdl and not op.act and (op.mx or op.token_major)
         return _ptr(t[n:] if second else t[:n], U8, 128)
+
+    def _mx_down_columns(self, b):
+        """Share the down input over two weight slots on each CTA of a pair."""
+        g = b.g
+        return (
+            self.gated
+            and not self.fused_finalize
+            and g["wm_gu"]
+            and g["wm_dn"]
+            and not (g["two_rows"] or g["check_density"])
+            and self.E_total == self.E
+            and self.H % 512 == 0
+            and (
+                not g["long"]
+                or 4 * b.m * self.topk <= 3 * g["bm"] * self.E
+                or (g["check_rows"] and g["order_experts"])
+            )
+        )
+
+    def _mx_short_down_pdl(self, b, c):
+        """Overlap a paired down grid only when both projections share columns."""
+        return c.pdl and (
+            not b.g["wm_dn"]
+            or (self.enable_pdl and c.short_columns and self._mx_down_columns(b))
+        )
 
     def _long_down_pdl(self, b):
         """Overlap the gate/up tail with independent down weight loads.

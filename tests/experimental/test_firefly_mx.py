@@ -1025,6 +1025,7 @@ def test_mx_relu_pair_padding(fused, local):
     "e,m,h,inter,fused,wide,wpair",
     [
         (192, 1153, 4096, 2048, False, False, False),
+        (192, 1153, 5120, 2048, False, True, False),
         (256, 1024, 4096, 512, False, False, False),
         (256, 1024, 4096, 2048, False, False, True),
         (256, 1536, 4096, 2048, False, False, True),
@@ -1047,8 +1048,43 @@ def test_mx_short_pair_columns(e, m, h, inter, fused, wide, wpair):
     assert down.wpair == wpair
     if wpair:
         assert down.acc_stages == 2 and down.wslots == 2 and down.D == 8
-    assert down.launch_pdl == (not wide)
-    assert up.trigger_early == (not fused and not wide)
+        if up.mx_pair_columns:
+            assert not down.dynamic
+    assert down.launch_pdl == (not wide or up.mx_pair_columns)
+    assert up.trigger_early == (not fused and down.launch_pdl)
+
+
+@pytest.mark.parametrize("m,wide", [(1536, False), (1537, True)])
+def test_mx_short_pair_columns_no_pdl(m, wide):
+    from flashinfer.experimental.firefly.gemm import GroupedGemm, use_pdl
+
+    ops = _check_routed_scales(
+        256, m, 4096, 2048, False, False, paired=True, topk=8, pair_columns=wide
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.mx_pair_columns and down.mx_pair_columns == wide
+    assert not use_pdl(down) and not down.dynamic
+    if wide:
+        assert not up.trigger_early and not down.launch_pdl
+    else:
+        assert down.wpair
+
+
+@pytest.mark.parametrize("pdl", [False, True])
+@pytest.mark.parametrize("m", [2304, 4095])
+def test_mx_down_cache(m, pdl):
+    """Include the intermediate scales and the result in the L2 budget."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+    from flashinfer.experimental.firefly.schedule import mx_reduce_fits_l2
+
+    ops = _check_routed_scales(256, m, 2048, 512, False, pdl, paired=False, topk=8)
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.token_major and not up.two_cta and not down.wm2
+    budget = m * (8 * (4096 + 512 + 16) + 4096)
+    assert mx_reduce_fits_l2(m, 8, 2048, 512, budget)
+    assert not mx_reduce_fits_l2(m, 8, 2048, 512, budget - 1)
+    l2 = getattr(torch.cuda.get_device_properties("cuda"), "L2_cache_size", 0)
+    assert down.evict_weights == (budget <= l2)
 
 
 def test_mx_gate_column_budget():
@@ -1319,7 +1355,7 @@ def test_mx_active_replay(fused, inter):
     assert [op.trim_x for op in gemms] == [False, inter == 4608]
 
 
-def _repeated_weights(e, h, inter, gated):
+def _repeated_weights(e, h, inter, gated, columns=None):
     from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
 
     # All experts return the same product. Replicate the packed
@@ -1329,7 +1365,7 @@ def _repeated_weights(e, h, inter, gated):
     w1[:, :inter, 0] = 1
     if gated:
         w1[:, inter:, 32] = 32
-    w2[:, :, 0] = 1
+    w2[:, :, 0] = 1 if columns is None else columns
     weights = FireflyMxfp8Mxfp4Config.prepare_weights(
         w1,
         w2,
@@ -1465,7 +1501,12 @@ def _check_routed_scales(
         assert g["long"]
         passes = 32 if g["wm_gu"] and layer.mx_vector_scales else 16
         assert g["gather_input"] == (passes * 256 >= layer.N1)
-    weights = _repeated_weights(e, h, inter, gated)
+    columns = None
+    if pair_columns:
+        # Each CTA rank and slot has a distinct E2M1 code and exponent.
+        columns = torch.tensor([1, -3, 6, -8], device="cuda")
+        columns = columns.repeat_interleave(128).repeat(h // 512)
+    weights = _repeated_weights(e, h, inter, gated, columns)
     q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
     sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
     row = torch.arange(m, device="cuda")[:, None]
@@ -1583,6 +1624,8 @@ def _check_routed_scales(
             value = torch.exp2(sf[:, :1].float() - 127) * q[:, :1].float()
             expected = 32 * value if gated else value.relu().square()
             expected *= valid.sum(dim=1, keepdim=True)
+            if columns is not None:
+                expected = expected * columns
             assert torch.equal(out, expected.bfloat16().expand_as(out))
             inv = layer.ws.view("inverse", (m, topk), torch.int32)
             assert (inv[~valid] == -1).all()

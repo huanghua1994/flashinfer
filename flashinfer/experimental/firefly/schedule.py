@@ -277,6 +277,16 @@ def mx_relu_pairs(m, topk, n, k, experts, capacity):
     return padded_rows(m, topk, experts, 256) <= 1.10 * single
 
 
+def mx_reduce_fits_l2(m, topk, h, i, l2_bytes):
+    """Prefer keeping the down output in L2 until the separate reduction.
+
+    Budget for the valid BF16 routes and result, plus the MXFP8 input
+    to the down projection with one scale byte per 32 elements.
+    Estimate useful data only, excluding padding and routing metadata.
+    """
+    return m * (2 * h * (topk + 1) + topk * (i + i // 32)) <= l2_bytes
+
+
 def mx_long_pdl(k, fused, capacity, *, paired=False):
     """Overlap the last projection tiles with the first down weight loads.
 
@@ -309,8 +319,8 @@ def mx_column_pairs(n, experts, sms, *, paired=True):
 def mx_gather_down(m, topk, experts, h, i, sms, capacity, *, paired=True):
     """Share a 64-row down input across two slots after two pipeline turns.
 
-    CTA pairs also give up a second accumulator and launch overlap,
-    so require more than three quarters fill.
+    CTA pairs use a single accumulator, so require more than three
+    quarters fill.
     """
     return (
         (not paired or m * topk > 48 * experts)

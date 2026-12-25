@@ -1072,12 +1072,13 @@ class GroupedGemm:
             if not (
                 mx
                 and self.wm2
-                and not (act or fused_out or mx_wide or mx_pair_columns)
+                and not (act or fused_out or mx_wide or check_rows or claim_tiles)
                 and not (x_gather or l2_tiles or evict_weights or skip_empty)
-                and bm == bk == 128
+                and bk == 128
                 and k % bk == 0
+                and bm == (64 if mx_pair_columns else 128)
             ):
-                raise ValueError("Paired PDL requires a fixed 128-row MX down tile")
+                raise ValueError("Paired PDL requires a fixed MX down tile")
         assert not two_cta or (
             (self.token_major and not launch_pdl and not claim_tiles)
             or (
@@ -2690,8 +2691,7 @@ class GroupedGemm:
             )
 
         dw, dx = {}, {}
-        # Short projections have separate descriptor slots during PDL.
-        # Wide pairs run serially and reuse the same slot for down weights.
+        # Overlapping projections use separate descriptor slots.
         if cutlass.const_expr(
             self.w_l2_256
             and (
@@ -2733,7 +2733,9 @@ class GroupedGemm:
                         cache_policy=self._weight_policy(start // TNT, nrb, experts)
                     )
                 for h in cutlass.range_constexpr(self.wslots):
-                    wth = wtile + h
+                    # Match the main loop: neighboring ranks own alternating
+                    # weight columns and their corresponding scale tiles.
+                    wth = wtile + (2 if self.wm2 else 1) * h
                     if cutlass.const_expr(self.wpair):
                         wth = wtile + cutlass.min(
                             Int32(h), NT - 1 - self.wslots * (start % TNT)
