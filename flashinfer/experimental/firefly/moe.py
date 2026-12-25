@@ -417,24 +417,15 @@ class _Choices(NamedTuple):
 
 
 class _GemmSpec(NamedTuple):
-    """A grouped GEMM's launch decisions (``CuteMoE._gate_up_spec`` / ``_down_spec``): its tiles and GroupedGemm keyword
-    arguments, whether it runs by die, the weights it reads ("w1" / "w2", or their split copies "w1d" / "w2d"); for the
-    down GEMM also its accumulator stages and form."""
+    """Tile geometry, kernel options and the weight argument for one projection."""
 
     tiles: Tiles
     kw: dict
-    die: bool
     weights: str
-    acc: int = 1
-    token_major: bool = (
-        False  # the long batches' token-major down (fused, or the CTA pairs)
-    )
-    pairs: bool = (
-        False  # CTA pairs: token-major over the pair table, or weight-major (wm2)
-    )
-    wide: bool = False  # two N tiles per pair tile
-    w256: bool = False  # the weight-major variable-N pairs (Rules.w256)
-    eroute: bool = False  # the fused down without Scatter: each row's token and weight through eroute
+
+    def build(self, n, k, bm, act):
+        t = self.tiles
+        return GroupedGemm(n, k, bm, t.block_n, t.block_k, t.stages, act, **self.kw)
 
 
 class _Workspace:
@@ -1927,7 +1918,7 @@ class CuteMoE:
             if gkw.get("mx_pair_columns"):
                 # The paired gather already requires a longer K loop.
                 assert 2 * gu.stages * gu.block_k <= H
-            return _GemmSpec(gu, gkw, False, "w1")
+            return _GemmSpec(gu, gkw, "w1")
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
         die = self._die_table(b, 0) is not None and g["die_w1"]
@@ -1965,33 +1956,25 @@ class CuteMoE:
                 gu = gu._replace(
                     stages=self._most_stages(N1, H, bm, gu, True, cap, **gkw)
                 )
-        return _GemmSpec(gu, gkw, die, wname)
+        return _GemmSpec(gu, gkw, wname)
 
     def _queue_gate_up(self, pl, b, c, v, spec):
         """The gate/up GEMM of ``spec`` (``_gate_up_spec``)."""
         N1, H = self.N1, self.H
         m, g, stream = b.m, b.g, b.stream
-        bm, long, two, tiles = g["bm"], g["long"], g["two"], g["tiles"]
+        bm, long, tiles = g["bm"], g["long"], g["tiles"]
         fused, ns, place, sf_gather = self.fused_finalize, c.ns, c.place, c.sf_gather
         gu = spec.tiles
+        op = spec.build(N1, H, bm, True)
         if self.mx and not long and g["gather_input"]:
             # Indexed Scatter publishes its row table at kernel completion.
-            assert not spec.kw["launch_pdl"], "paired gather must wait for Scatter"
+            assert not op.launch_pdl, "paired gather must wait for Scatter"
         pl.sched = pl.sched._replace(gate_up=gu)
         ones_gs = not self.mx and not self.row_scales and (ns or g["w256"])
         zero_rows = long and fused
         self._grouped(
             pl,
-            GroupedGemm(
-                N1,
-                H,
-                bm,
-                gu.block_n,
-                gu.block_k,
-                gu.stages,
-                True,
-                **spec.kw,
-            ),
+            op,
             # the activation rows: the MoE input's (x_gather; no Scatter) or the scatter's copies; their
             # block scales: the input's (modes 1, 2) or the scatter's copy; row scales likewise
             _arg("q", self.x_dtype, 16)
@@ -2005,7 +1988,7 @@ class CuteMoE:
             if ones_gs
             else (_arg("gs", F32) if ns and not self.mx else _ptr(v.gs, F32)),
             _ptr(v.q2, U8),
-            self._claims(v, "gu", spec.die, two),
+            self._claims(v, "gu", op.die, op.two_cta),
             tiles * cdiv(N1, gu.block_n),
             stream,
             tok=v.eroute
@@ -2063,7 +2046,6 @@ class CuteMoE:
             dn = g["s"].down
             if dp:
                 dn = dn._replace(block_n=256)
-            acc = 1 if dp or g["mx_wide"] else 2
             kw = dict(
                 mx=True,
                 mx_wide=g["mx_wide"],
@@ -2081,7 +2063,7 @@ class CuteMoE:
                 count_active=c.count_active,
                 evict_weights=not dp and not wm2 and weight_evict("DN", m),
                 l2_tiles=down_l2_tiles(m, H, k2) if not (long or wm2) else 0,
-                acc_stages=acc,
+                acc_stages=1 if dp or g["mx_wide"] else 2,
             )
             if (
                 long
@@ -2103,7 +2085,7 @@ class CuteMoE:
             # At high density consecutive full tiles favor two
             # accumulators to overlap the larger writeback.
             if self._mx_down_columns(b):
-                acc = kw["acc_stages"] = 1
+                kw["acc_stages"] = 1
                 kw["mx_pair_columns"] = True
                 kw["mx_overlap_columns"] = g["check_rows"]
             elif (
@@ -2134,11 +2116,9 @@ class CuteMoE:
             # If K fits in the 128-column pipeline, favor fewer activation
             # loads and wider bulk reductions over a second accumulator.
             if tm and not dp and k2 <= dn.stages * dn.block_k:
-                acc = kw["acc_stages"] = 1
+                kw["acc_stages"] = 1
                 dn = self._mx_stages(H, k2, bm, dn._replace(block_n=256), False, kw)
-            return _GemmSpec(
-                dn, kw, False, "w2", acc, token_major=tm, pairs=dp or wm2, eroute=eroute
-            )
+            return _GemmSpec(dn, kw, "w2")
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
         # last one past I filled with zeros by the TMA (GroupedGemm k_tail)
         ktk = {"k_tail": True} if not self.gated and k2 % 256 else {}
@@ -2168,7 +2148,7 @@ class CuteMoE:
                 k128=rules.k128(long),
                 **skw,
             )
-            return _GemmSpec(Tiles(128, 256, 5), kw, die, wname, 1, w256=True)
+            return _GemmSpec(Tiles(128, 256, 5), kw, wname)
         if long and (fused or g["dpair"]):
             # Long batches, fused: token-major (128 tokens x bn weight rows per tile, one CTA per SM, tiles from
             # GroupedGemm.pick_tiles_token_major), each tile row added into its token's output row with one bulk
@@ -2220,16 +2200,7 @@ class CuteMoE:
             kw = dict(
                 evict_weights=ev, acc_stages=acc, launch_pdl=pdl, **tm, **pk, **ktk
             )
-            return _GemmSpec(
-                Tiles(dbn, dk, dst),
-                kw,
-                die,
-                wname,
-                acc,
-                token_major=True,
-                pairs=dp,
-                wide=wide,
-            )
+            return _GemmSpec(Tiles(dbn, dk, dst), kw, wname)
         fkw = (
             dict(fused_out=True, clear=E, unit_a_gs=False)
             if fused
@@ -2309,15 +2280,7 @@ class CuteMoE:
             **fkw,
             **ktk,
         )
-        return _GemmSpec(
-            Tiles(128, dk, dst),
-            kw,
-            die,
-            wname,
-            acc,
-            pairs=wm2,
-            eroute=eroute,
-        )
+        return _GemmSpec(Tiles(128, dk, dst), kw, wname)
 
     def _queue_down(self, pl, b, c, v, spec):
         """The down GEMM and, without the fused finalize, ReduceRoutes.
@@ -2334,60 +2297,36 @@ class CuteMoE:
         bm, tiles, fused, pdl = g["bm"], g["tiles"], self.fused_finalize, c.pdl
         dn = spec.tiles
         pl.sched = pl.sched._replace(down=dn)
-        op = GroupedGemm(H, k2, bm, dn.block_n, dn.block_k, dn.stages, False, **spec.kw)
-        if spec.w256:
-            self._grouped(
-                pl,
-                op,
-                _ptr(v.q2, FP4, 32),
-                _ptr(v.sf2, FP8, 16),
-                spec.weights,
-                _ptr(self._dummy, F32),
-                _ptr(v.routed, BF16),
-                self._claims(v, "dn", spec.die, True),
-                tiles * cdiv(H, dn.block_n),
-                stream,
-                # the pair table where the rows are padded to 128 (else the GEMM counts the rows in use)
-                count=v.pairs if spec.kw["pair_table"] else None,
-            )
-        elif spec.token_major:
-            dp = spec.pairs
-            self._grouped(
-                pl,
-                op,
-                _ptr(v.q2, self.x_dtype, 32),
-                _ptr(v.sf2, self.sf_dtype, 16),
-                spec.weights,
-                _ptr(v.rwt if fused else self._dummy, F32),
-                _arg("out", BF16) if fused else _ptr(v.routed, BF16),
-                self._claims(v, "dn", spec.die, dp),
-                # pairs: at most (tiles + E) / 2 pair tiles of two CTAs
-                (2 * cdiv(tiles + E, 2) if dp else tiles)
-                * cdiv(H, dn.block_n * (2 if spec.wide else 1)),
-                stream,
-                tok=v.rtok if fused else None,
-                count=v.pairs if dp else None,
-                tb=v.pairs[1:] if dp else None,
-            )
+        op = spec.build(H, k2, bm, False)
+
+        # Only token-major pairs index a table of paired rows. Weight-major
+        # pairs can also read the pair count but keep the ordinary grid bound.
+        paired_rows = op.token_major and op.two_cta
+        grid_rows = 2 * cdiv(tiles + E, 2) if paired_rows else tiles
+        columns = dn.block_n * (2 if op.token_major and op.wide else 1)
+        # Without Scatter, read routing weights via the original route.
+        if op.route_rows:
+            weights, tok, base = _arg("wts", F32), v.eroute, v.tbase
         else:
-            er = spec.eroute
-            self._grouped(
-                pl,
-                op,
-                _ptr(v.q2, self.x_dtype, 32),
-                _ptr(v.sf2, self.sf_dtype, 16),
-                spec.weights,
-                (_arg("wts", F32) if er else _ptr(v.rwt, F32))
-                if fused
-                else _ptr(self._dummy, F32),
-                _arg("out", BF16) if fused else _ptr(v.routed, BF16),
-                self._claims(v, "dn", spec.die, spec.pairs),
-                tiles * cdiv(H, dn.block_n),
-                stream,
-                tok=(v.eroute if er else v.rtok) if fused else None,
-                clr=v.ecount if fused else None,
-                tb=v.tbase if er else None,
-            )
+            weights = _ptr(v.rwt if fused else self._dummy, F32)
+            tok = v.rtok if fused else None
+            base = v.pairs[1:] if paired_rows else None
+        self._grouped(
+            pl,
+            op,
+            _ptr(v.q2, self.x_dtype, 32),
+            _ptr(v.sf2, self.sf_dtype, 16),
+            spec.weights,
+            weights,
+            _arg("out", BF16) if fused else _ptr(v.routed, BF16),
+            self._claims(v, "dn", op.die, op.two_cta),
+            grid_rows * cdiv(H, columns),
+            stream,
+            tok=tok,
+            count=v.pairs if op.pair_table else None,
+            clr=v.ecount if fused and not op.token_major else None,
+            tb=base,
+        )
         # With complementary grids, reduce once after the second one.
         if fused or (g["check_rows"] and not g["mx_wide"]):
             return
