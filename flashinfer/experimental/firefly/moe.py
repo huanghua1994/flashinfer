@@ -145,7 +145,13 @@ from .schedule import (
     two_cta_down,
     weight_evict,
 )
-from .weights import check_weights, mx_weight_shape, view_weights
+from .weights import (
+    KernelWeights,
+    check_weights,
+    mx_weight_args,
+    mx_weight_shape,
+    view_weights,
+)
 from . import locality, schedule_die
 from . import schedule_sm107 as rubin
 
@@ -681,18 +687,24 @@ class CuteMoE:
         # domains (always on sm_107a) the die rules of the architecture for weights split on the dies' memory
         self.sm107 = (props.major, props.minor) == (10, 7)
         _require(not (mx and self.sm107), "Unsupported device for Firefly MX")
-        self.ld = not mx and (self.sm107 or locality.supported(self.dev))
+        self.ld = self.sm107 or locality.supported(self.dev)
         self.rules = rubin.Rules() if self.sm107 else Rules()
+        # MX reorders column groups after selecting the row plan, so
+        # only the counter space depends on domain support at this point.
         self.die_rules = (
             schedule_die.DieRules(
                 self.sm107, self.cta_smem, (props.major, props.minor) == (10, 3)
             )
-            if self.ld
+            if self.ld and not mx
             else None
         )
         # the tile counters (Rules / DieRules.claim_words; _claims) and the TMA descriptor copies (_tmaps; long_pdl:
         # the PDL down GEMM's copies in a second half)
-        self.claim_words = (self.die_rules or self.rules).claim_words(self.sms)
+        self.claim_words = (
+            schedule_die.DieRules.claim_words(self.sms)
+            if self.ld
+            else self.rules.claim_words(self.sms)
+        )
         # Short MX projections can both promote weights before the PDL wait.
         extra = mx or self.rules.long_pdl(self.H)
         self.tmap_bytes = (4 if extra else 2) * self.sms * 512
@@ -780,7 +792,6 @@ class CuteMoE:
             bm32_rpe=rules.bm32_rpe(self.I),
         )
         if self.mx:
-            _require(not any(local), "MX weights require ordinary layout")
             if self.gated and m <= 4:
                 gu = direct_mx_stages(m * T, N1, H, self.sms, self.sm_bytes)
                 dn = direct_mx_stages(m * T, H, self.I, self.sms, self.sm_bytes)
@@ -1914,11 +1925,13 @@ class CuteMoE:
                 )
             ):
                 gkw["evict_single"] = True
+            skw, wname = self._mx_split_kw(b, 0, N1, gkw)
+            gkw.update(skw)
             gu = self._mx_stages(N1, H, bm, gu, True, gkw)
             if gkw.get("mx_pair_columns"):
                 # The paired gather already requires a longer K loop.
                 assert 2 * gu.stages * gu.block_k <= H
-            return _GemmSpec(gu, gkw, "w1")
+            return _GemmSpec(gu, gkw, wname)
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
         die = self._die_table(b, 0) is not None and g["die_w1"]
@@ -2105,6 +2118,8 @@ class CuteMoE:
                 # ahead of the two accumulators without claiming tiles.
                 if c.short_columns:
                     kw["claim_tiles"] = 0
+            skw, wname = self._mx_split_kw(b, 1, H, kw)
+            kw.update(skw)
             dn = self._mx_stages(H, k2, bm, dn, False, kw)
             if (
                 bm == 16
@@ -2118,7 +2133,22 @@ class CuteMoE:
             if tm and not dp and k2 <= dn.stages * dn.block_k:
                 kw["acc_stages"] = 1
                 dn = self._mx_stages(H, k2, bm, dn._replace(block_n=256), False, kw)
-            return _GemmSpec(dn, kw, "w2")
+            die = kw.get("die")
+            if die is not None and not long and self.E_total != E:
+                kw["exit_if_no_rows"] = True
+            # Equal list lengths keep both domains near the same
+            # activation rows. With two row blocks per weight load
+            # the cost of remote pairs is amortized one turn sooner.
+            if (
+                die is not None
+                and die.counts[0] != die.counts[1]
+                and long
+                and not g["wm_gu"]
+                and wm2
+                and k2 >= (3 if g["mx_wide"] else 4) * dn.stages * dn.block_k
+            ):
+                kw["even_domains"] = True
+            return _GemmSpec(dn, kw, wname)
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
         # last one past I filled with zeros by the TMA (GroupedGemm k_tail)
         ktk = {"k_tail": True} if not self.gated and k2 % 256 else {}
@@ -2413,13 +2443,32 @@ class CuteMoE:
             or g["check_density"]
         ):
             return False
-        if g["wm_dn"] and not (self.mx and self.gated and not any(b.local)):
+        if g["wm_dn"] and not (self.mx and self.gated):
             return False
         if self.mx:
             return mx_long_pdl(
                 self.I, self.fused_finalize, self.cta_smem, paired=g["wm_dn"]
             )
         return self.rules.long_pdl(self.H)
+
+    def _mx_split_kw(self, b, which, n, kw):
+        """Order whole column groups by domain without changing the row plan."""
+        if not b.local[which] or not self.l2_bytes:
+            return self._split_kw(b, which, False)
+        # Bound the working set by the expected number of local routes.
+        routes = b.m * self.topk * self.E // self.E_total
+        weight_bytes = min(routes, self.E) * n * (self.H if not which else self.I) // 2
+        split = b.local.w1_split if not which else b.local.w2_split
+        budget = schedule_die.mx_die_min_bytes(
+            self.l2_bytes, not which, b.g["long"], not split
+        )
+        die = (
+            not kw.get("skip_empty")
+            and weight_bytes >= budget
+            and n % 512 == 0
+            and self._die_table(b, which) is not None
+        )
+        return self._split_kw(b, which, die)
 
     def _split_kw(self, b, which, die):
         """A grouped GEMM's arguments over the split layout (``which``: 0 the gate/up's w1, 1 the down's w2): by die
@@ -2503,6 +2552,8 @@ class CuteMoE:
         grid = grid_size(op.storage.size_in_bytes())
         assert w256_grid is None or grid == w256_grid, "w256: unexpected compiled grid"
         assert not op.two_cta or grid % 2 == 0, "two_cta: whole CTA pairs"
+        # The high half of the MX arrival counter is read as signed.
+        assert not (self.mx and op.die) or grid < 32768
         # CTA pairs by die: each pair's rank slot within its claims block (claims[8 + pair])
         assert not (op.two_cta and getattr(op, "die", False)) or (
             8 + grid // 2 <= schedule_die.pair_claim_words(self.sms)
@@ -2512,45 +2563,43 @@ class CuteMoE:
 
     # ----------------------------------------------------------------------------------------------------------- call
 
+    def _check_mx_weights(self, w):
+        """Check both layouts. Sliced values have one more axis than scales."""
+        for name, n, k in (("w1", self.N1, self.H), ("w2", self.H, self.I)):
+            split = getattr(w, name + "_sf").ndim == 4
+            for key in (name, name + "d"):
+                if getattr(w, key) is None:
+                    continue
+                copy = key != name
+                _require(not (copy and split), f"{key} requires ordinary {name}")
+                parts = (2,) if split or copy else ()
+                _require(
+                    not parts or n % 512 == 0,
+                    f"{key} needs whole 256-row tiles per domain",
+                )
+                rows = n // 2 if parts else n
+                for field, shape in (
+                    (key, mx_weight_shape(self.E, rows, k)),
+                    (key + "_sf", (self.E, rows, k // 32)),
+                ):
+                    t = getattr(w, field)
+                    _check_tensor(field, t, parts + shape, (torch.uint8,))
+                    _require(
+                        t.device == self.dev
+                        and t.is_contiguous()
+                        and t.data_ptr() % 32 == 0,
+                        f"{field} must be contiguous, 32-byte aligned and on {self.dev}",
+                    )
+
     def _weights(self, weights):
         """A call's ``KernelWeights`` (also from a weight view) and their addresses; checked (``weights.check_weights``)
         the first time these tensors come (address, type, shape and strides: a view of the same storage with another
         layout is checked again): once per prepared weight set, not per call."""
         if self.mx:
-            _require(
-                isinstance(weights, Mapping)
-                and set(weights) == {"w1", "w1_sf", "w2", "w2_sf", "gated"}
-                and weights["gated"] == self.gated,
-                "Expected matching Firefly MXFP4 weight view",
-            )
-            tensors = (weights["w1"], weights["w1_sf"], weights["w2"], weights["w2_sf"])
-            a, b, c, d = (t.data_ptr() for t in tensors)
-            dummy = self._dummy
-            pad = dummy.data_ptr()
-            waddr = (a, b, pad, c, d, pad, 0, 0, 0, 0)
-            key = (
-                waddr,
-                tuple((t.device, t.dtype, t.shape, t.stride()) for t in tensors),
-            )
-            if key not in self._wok:
-                for name, n, k in (("w1", self.N1, self.H), ("w2", self.H, self.I)):
-                    for field, shape in (
-                        (name, mx_weight_shape(self.E, n, k)),
-                        (name + "_sf", (self.E, n, k // 32)),
-                    ):
-                        t = weights[field]
-                        _check_tensor(field, t, shape, (torch.uint8,))
-                        _require(
-                            t.device == self.dev
-                            and t.is_contiguous()
-                            and t.data_ptr() % 32 == 0,
-                            f"{field} must be contiguous, 32-byte aligned and on {self.dev}",
-                        )
-                if len(self._wok) >= _PTRS_MAX:
-                    self._wok.clear()
-                self._wok[key] = ORDINARY
-            return (*tensors[:2], dummy, *tensors[2:], dummy), waddr, ORDINARY
-        if isinstance(weights, Mapping):  # weights.prepare_view / weight_view
+            _require(isinstance(weights, Mapping), "Expected Firefly MXFP4 weight view")
+            q1, sf1, q2, sf2, *copies = mx_weight_args(weights, self.gated)
+            weights = KernelWeights(q1, sf1, self._dummy, q2, sf2, self._dummy, *copies)
+        elif isinstance(weights, Mapping):  # weights.prepare_view / weight_view
             if weights.get("gated", self.gated) != self.gated:
                 raise ValueError(
                     f"a {'gated' if weights['gated'] else 'non-gated'} weight view for {self.activation!r}"
@@ -2560,15 +2609,27 @@ class CuteMoE:
         wkey = (
             waddr,
             tuple(
-                [None if t is None else (t.dtype, t.shape, t.stride()) for t in weights]
+                [
+                    None if t is None else (t.device, t.dtype, t.shape, t.stride())
+                    for t in weights
+                ]
             ),
         )
         local = self._wok.get(wkey)
         if local is None:
-            check_weights(weights, self.E, self.H, self.I, self.gated, self.dev)
+            if self.mx:
+                self._check_mx_weights(weights)
+                if len(self._wok) >= _PTRS_MAX:
+                    self._wok.clear()
+            else:
+                check_weights(weights, self.E, self.H, self.I, self.gated, self.dev)
             # w1 / w2 split themselves ("split") or with a split copy w1d / w2d ("copy"); the split tensors' halves on
             # their dies' memory (a copy elsewhere keeps the layout, not the placement: no die schedule then)
-            s1, s2 = weights.w1.dim() == 4, weights.w2.dim() == 4
+            s1, s2 = (
+                (weights.w1_sf.ndim == 4, weights.w2_sf.ndim == 4)
+                if self.mx
+                else (weights.w1.ndim == 4, weights.w2.ndim == 4)
+            )
             homed = tuple(
                 t is not None
                 and t_sf is not None

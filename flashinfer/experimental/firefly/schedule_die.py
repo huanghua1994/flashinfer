@@ -57,6 +57,15 @@ DIE_W256_H = 5120
 DIE_W256_FILL = 0.85
 
 
+def mx_die_min_bytes(l2_bytes, up, long, copy):
+    """Weight traffic needed to amortize ranking the MX grid, in bytes."""
+    if long:
+        return 4 * l2_bytes
+    # On short batches gate/up has more setup to hide. With a second
+    # copy we can avoid split addressing as well as the rank exchange.
+    return (8 if copy else 3) * (2 if up else 1) * l2_bytes
+
+
 def split_layout(w1_expert_bytes, w2_expert_bytes):
     """Whether ``weights.localize_weights(localize="split")`` puts a layer's weights in the split layout as their only
     copy (each expert's FP4 gate/up and down bytes): experts of at least DIE_LARGE_EXPERT. Smaller experts keep the

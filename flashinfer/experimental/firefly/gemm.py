@@ -691,6 +691,9 @@ class GroupedGemm:
         mx_pair_columns: Reuse an activation tile across two weight slots.
         mx_overlap_columns: Begin the first slot while the epilogue reads
             the preceding tile. Requires a single accumulator stage.
+        even_domains: Balance the lengths of the two static lists by
+            assigning equal numbers of CTA pairs to them.
+        exit_if_no_rows: Skip domain ranking for an empty local down projection.
         density_topk: For complementary MX gate/up launches, compare the route count
             (tokens at tb_ptr times top-k) with the padded row count from ScatterChunks.
         skip_empty: Weight-major without PDL or claiming (the down GEMM after a two_cta gate/up): every role skips the
@@ -742,6 +745,9 @@ class GroupedGemm:
     x_boxes = 1
     trim_x = False
     mx_pair_columns = False
+    even_domains = False
+    exit_if_no_rows = False
+    interleave_domains = False
     evict_single = False
     sf_vec = SF_VEC
     x_dtype = cutlass.Float4E2M1FN
@@ -798,6 +804,8 @@ class GroupedGemm:
         check_rows=False,
         mx_pair_columns=False,
         mx_overlap_columns=False,
+        even_domains=False,
+        exit_if_no_rows=False,
     ):
         if check_rows:
             if not (
@@ -853,8 +861,6 @@ class GroupedGemm:
                 or wide
                 or x_sf_gather not in (0, 2)
                 or (not fused_out and not unit_a_gs)
-                or die
-                or wsplit
             ):
                 raise ValueError("Unsupported MX grouped GEMM configuration")
             self.mx = True
@@ -872,9 +878,9 @@ class GroupedGemm:
         # the output bits are the same.
         # die (a locality.SmTable, with wsplit; schedule_die.DieRules): each N half's tiles run on the SMs of the
         # die whose memory holds it. Each CTA reads its SM's die from the table (die_mask, compile-time constants) and
-        # takes a rank in it with an atomic (claims[die]; a die whose ranks are all taken: one of the other's; claims[2]
-        # counts the CTAs, the last zeroes the three); a die's G CTAs (G0: the grid's share of die 0's SMs) take its
-        # tiles (each row block's N tiles of its half). The short batches' weight-major GEMMs claim: the first two
+        # takes a rank with an atomic. Excess CTAs take ranks on the other domain. MX counts both domains in
+        # claims[0] and resets it on the last arrival. Otherwise claims[0:2] count ranks and claims[2] counts
+        # completions for the reset. The short batches' weight-major GEMMs claim: the first two
         # round-robin (j = rank, rank + G), the rest claimed from the die's counter (claims[3 + die]), then, its list
         # done, from the other die's (claims[5] counts the CTAs done; the last zeroes claims[3..5]). The long batches'
         # token-major and CTA-pair GEMMs do not claim: j = rank + i G, with a rotation within waves for w256
@@ -886,6 +892,19 @@ class GroupedGemm:
         self.die = die is not None
         self.die_mask = tuple(die.mask) if die is not None else ()
         self.die_counts = tuple(die.counts) if die is not None else ()
+        assert not even_domains or (
+            self.die and mx and two_cta and not (token_major or act)
+        )
+        # Static token-major rows and overlapping column pairs each
+        # give the two domains equal work, regardless of SM counts.
+        if self.die and (
+            mx_overlap_columns or even_domains or (mx and token_major and act)
+        ):
+            self.even_domains = True
+        if exit_if_no_rows:
+            assert mx and self.die and not (act or place_tiles or trigger_early)
+            assert not (zero_rows or zero_out) and (not clear or fused_out)
+            self.exit_if_no_rows = True
         # route_rows = topk (short batches at block_m <= 32, no Scatter): the tiles' rows are routes listed per expert
         # by SelectExperts(eroute): row i of tile t is route eroute[tbase[t] + i] (rowtok_ptr; token = route / topk).
         # The weight-major gate/up gathers its activation rows and block scales by token (x_gather with x_sf_gather 2)
@@ -1190,7 +1209,6 @@ class GroupedGemm:
         # Pair two 256-column MMAs over the same activation tile.
         # Each CTA loads weight tiles rank and rank + 2 within the
         # group of four. Each epilogue warpgroup drains one of them.
-        # The MX checks above exclude split weights and die scheduling.
         if mx_overlap_columns and not mx_pair_columns:
             raise ValueError("Overlapping column groups require paired columns")
         if mx_pair_columns:
@@ -1273,8 +1291,10 @@ class GroupedGemm:
             wsplit
             and not skip_empty
             and not (token_major and claim_tiles)
-            and self.tnt % 2 == 0
-            and self.nt % (2 * self.wslots) == 0
+            and (
+                (self.mx_pair_columns and not self.dynamic)
+                or (self.tnt % 2 == 0 and self.nt % (2 * self.wslots) == 0)
+            )
         ), (
             "die: over split weights; token-major and CTA pairs without claiming, no skip_empty"
         )
@@ -1297,6 +1317,12 @@ class GroupedGemm:
         # stores that can cover a single row block in one warpgroup.
         # Two weight slots split the output columns between warpgroups.
         self.split_columns = mx and self.wslots == 2
+        if mx and wsplit and act:
+            # Balance the first wave across both halves without ranking CTAs.
+            self.interleave_domains = not (
+                self.die or self.two_cta or self.token_major or self.wslots != 1
+            )
+            assert not self.interleave_domains or self.tnt == self.nt
         split_write = self.split_columns or (
             self.wm2 and mx and (act or fused_out or self.row_blocks == 2)
         )
@@ -1330,6 +1356,10 @@ class GroupedGemm:
         self.epi_threads = 32 * self.D
         # the worker warps' registers (schedule_sm107.gate_up_worker_regs), the epilogue warps' the rest
         assert worker_regs in (32, 48)
+        if mx and self.die and x_gather and self.cta_bm >= 128:
+            # Keep eight 64-bit token addresses live alongside the domain
+            # state instead of rebuilding them on every K step.
+            worker_regs = 48
         self.regs_worker = worker_regs
         self.regs_epi = min(
             256,
@@ -1714,11 +1744,14 @@ class GroupedGemm:
                 ),
             )
         elif cutlass.const_expr(self.sliced_w):
+            # Each half has its own sequence of K slices.
+            parts = 2 if self.wsplit else 1
+            wn = n // parts
             w_t = cute.make_tensor(
                 w_ptr,
                 cute.make_layout(
-                    (n, (128, k // 128), num_experts),
-                    stride=(128, (1, n * 128), n * k),
+                    (wn, (128, k // 128), num_experts * parts),
+                    stride=(128, (1, wn * 128), wn * k),
                 ),
             )
         act_sf = cute.make_tensor(
@@ -1993,6 +2026,14 @@ class GroupedGemm:
         tbp: cute.Pointer,
         invp: cute.Pointer,
     ):
+        if cutlass.const_expr(self.exit_if_no_rows):
+            # Scatter or the gate/up CTA placing the tiles publishes the
+            # row count before signaling. An empty shard has no counts to
+            # clear. Wait for upstream stores, including fused output zeros.
+            if count[0] == 0:
+                if cutlass.const_expr(self.launch_pdl):
+                    cute.arch.griddepcontrol_wait()
+                nvvm.exit()
         if cutlass.const_expr(self.check_rows):
             # Scatter publishes one immutable choice for the entire
             # grid. Exit all warps together before the first barrier.
@@ -2239,7 +2280,7 @@ class GroupedGemm:
             else:
                 self._epilogue_weight_major(*ea, rank, counts=count)
             bar_sync_cta(1)
-            if cutlass.const_expr(self.die):
+            if cutlass.const_expr(self.die and not self.mx):
                 if cutlass.const_expr(TWO):
                     if (tidx == 0) & (rank == 0):  # pairs: the leaders
                         self._die_rank_done(claims, grid // 2)
@@ -2483,7 +2524,7 @@ class GroupedGemm:
     @cute.jit
     def _weight_tile(self, tiles, w, kt):
         if cutlass.const_expr(self.sliced_w):
-            nt = self.n // self.cta_bn
+            nt = self.n // self.cta_bn // (2 if self.wsplit else 1)
             if cutlass.const_expr(self.flat_w):
                 row = ((w // nt) * self.kt + kt) * nt + w % nt
                 return tiles[(None, row, 0, 0)]
@@ -2740,7 +2781,7 @@ class GroupedGemm:
                         wth = wtile + cutlass.min(
                             Int32(h), NT - 1 - self.wslots * (start % TNT)
                         )
-                    wth = self._wsplit_tile(wth, NT)
+                    wth = self._wsplit_tile(wth, NT, start)
                     cute.copy(
                         tma_w,
                         self._weight_tile(tWg, wth, i % KT),
@@ -2770,7 +2811,7 @@ class GroupedGemm:
             if cutlass.const_expr(self.die):
                 nxt = self._die_first(st, bidx, num_tiles, ti + 1)
             if ti < self.l2_tiles and nxt < num_tiles:
-                wt = self._wsplit_tile(experts[nxt // NT] * NT + nxt % NT, NT)
+                wt = self._wsplit_tile(experts[nxt // NT] * NT + nxt % NT, NT, nxt)
                 if part < ND:
                     l2_prefetch(w_raw.toint() + Int64(wt) * BNK + Int64(part) * CH, CH)
                 else:
@@ -2892,10 +2933,12 @@ class GroupedGemm:
                 # EVICT_FIRST up to 1.5% slower, where this GEMM gets evict_weights (M <= 1024, few experts,
                 # 4096 <= H < 6144); kept as is.
                 pol = self._weight_policy(mb, nrb, experts)
-            if cutlass.const_expr(self.wsplit):
-                # the split layout's tiles, once per tile (a weight pair's two N tiles are in one half: + h below)
-                wtile_b = self._wsplit_tile(wtile_b, self.n // self.cta_bn)
-                wtile = self._wsplit_tile(wtile, NT)
+            # A 512-row pair may straddle the domain boundary. Remap
+            # those slots separately, even when reading without affinity.
+            crosses = self.mx_pair_columns and self.n % 1024 != 0
+            if cutlass.const_expr(self.wsplit and not crosses):
+                wtile_b = self._wsplit_tile(wtile_b, self.n // self.cta_bn, tile)
+                wtile = self._wsplit_tile(wtile, NT, tile)
             for kt in cutlass.range(KT, unroll=1):
                 bar = stage_ready + slot
                 if seq >= PREFETCH:
@@ -2933,6 +2976,9 @@ class GroupedGemm:
                             # the intervening weight tile and its scales.
                             wth = wtile + (2 if self.wm2 else 1) * h
                             wbh = wtile_b + (2 if self.wm2 else 1) * h
+                            if cutlass.const_expr(self.wsplit and crosses):
+                                wth = self._wsplit_tile(wth, NT)
+                                wbh = wth
                             if cutlass.const_expr(self.wide):
                                 # this CTA's half of N tile wtile + h
                                 wbh = wtile_b + 2 * h
@@ -3088,8 +3134,7 @@ class GroupedGemm:
 
     @cute.jit
     def _die_rank_issue(self, claims, inc):
-        """die: this CTA's die (its SM's bit of die_mask) and the claim of a rank in it (claims[die]; inc: 1, a pair's
-        peer 0, its rank comes from the leader)."""
+        """Claim a rank on the SM's domain. A pair's peer adds zero and takes the leader's rank."""
         sm = Int32(cute.arch.smid())
         word = Int32(0)
         for i, m in enumerate(self.die_mask):
@@ -3097,10 +3142,16 @@ class GroupedGemm:
                 sm // 32 == i, Int32(m - (1 << 32) if m >= 1 << 31 else m), word
             )
         d = (word >> (sm % 32)) & 1
+        counter = d
+        if cutlass.const_expr(self.mx):
+            # One 16-bit arrival count per domain. The old word gives
+            # a single order for assigning both local and remote ranks.
+            counter = Int32(0)
+            inc = inc << (16 * d)
         r = cute.arch.atomic_add(
             cute.make_ptr(
                 Int32,
-                claims.toint() + Int64(d) * 4,
+                claims.toint() + Int64(counter) * 4,
                 cute.AddressSpace.gmem,
                 assumed_align=4,
             ),
@@ -3111,12 +3162,16 @@ class GroupedGemm:
         return d, r
 
     def _die_g0(self, grid):
-        """die: the CTAs that take die 0's ranks: the grid's share of die 0's SMs, rounded."""
+        """The grid's share of domain 0's SMs, rounded to whole CTAs or pairs."""
         n0, n1 = self.die_counts
+        # For equal quotas the larger domain gets the odd CTA pair.
+        if self.even_domains:
+            return (grid + int(n0 >= n1)) // 2
         return (grid * n0 + (n0 + n1) // 2) // (n0 + n1)
 
     def set_w256_grid(self, grid_ctas, rows):
         """Specialize the static step per list before compilation. Keep the original step if neither list rotates."""
+        assert self.w256 and not self.mx_pair_columns
         # q can be 1, shifting the second wave already. This relies on w256 pairs having no PDL
         # prefetch, which would use _die_first(wave=1) instead of the rotated _die_step.
         pairs = grid_ctas // 2
@@ -3134,7 +3189,29 @@ class GroupedGemm:
     def _die_rank_finish(self, st, claims, grid, d, r, inc):
         """die: the rank among the die's G CTAs (its ranks all taken: a rank in the other die) into shared memory."""
         g0 = self._die_g0(grid)
-        if r >= cutlass.select_(d == 0, g0, grid - g0):
+        quota = cutlass.select_(d == 0, g0, grid - g0)
+        if cutlass.const_expr(self.mx):
+            a, b = r & 65535, r >> 16
+            seen = a + b
+            if (seen == grid - 1) & (inc == 1):
+                # All leaders in the selected grid must rank before exiting,
+                # even with zero tiles. Peers cannot reset the counter.
+                cute.arch.atomic_exch(
+                    cute.make_ptr(
+                        Int32, claims.toint(), cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    Int32(0),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            home = cutlass.select_(d == 0, a, b)
+            # Once either list fills, every subsequent arrival belongs
+            # to the other list, at rank (seen - filled list size).
+            remote = seen - (grid - quota)
+            local = cutlass.select_(home > remote, home, remote)
+            d = cutlass.select_(home < quota, d, 1 - d)
+            r = cutlass.select_(home < quota, local, seen - quota)
+        elif r >= quota:
             d = 1 - d
             r = cute.arch.atomic_add(
                 cute.make_ptr(
@@ -3252,9 +3329,14 @@ class GroupedGemm:
 
     @cute.jit
     def _die_tile(self, d, j, num_tiles):
-        """die: the j-th tile of die d's list (row block j // (TNT / 2), N tile j % (TNT / 2) of the die's half), or
-        num_tiles past the list."""
+        """Map a domain-local rank to a tile. A rank past the list maps to at least num_tiles."""
         THN = self.tnt // 2
+        if cutlass.const_expr(self.tnt % 2):
+            # Alternate ownership of the group straddling the split.
+            # Each domain gets exactly TNT groups over two row blocks.
+            pair, col = j // self.tnt, j % self.tnt
+            start = pair * (2 * self.tnt) + col + d * (THN + 1)
+            return start + cutlass.select_(col >= THN + 1 - d, Int32(THN), Int32(0))
         return cutlass.select_(
             j < num_tiles // 2, (j // THN) * self.tnt + d * THN + j % THN, num_tiles
         )
@@ -3284,7 +3366,11 @@ class GroupedGemm:
             g0 = self._die_g0(grid)
             g = cutlass.select_(d == 0, g0, grid - g0)
             THN = self.tnt // 2
-            j = (tile // self.tnt) * THN + tile % self.tnt - d * THN
+            if cutlass.const_expr(self.tnt % 2):
+                row, col = tile // self.tnt, tile % self.tnt
+                j = (row // 2) * self.tnt + col + (row % 2 - d) * (THN + 1)
+            else:
+                j = (tile // self.tnt) * THN + tile % self.tnt - d * THN
             nxt = j + g
             if cutlass.const_expr(len(self.rotation) > 0):
                 nxt = cutlass.select_(
@@ -3297,11 +3383,21 @@ class GroupedGemm:
             t = _w256_next(tile, self.rotation[0])
         return t
 
-    def _wsplit_tile(self, w, nt):
+    def _wsplit_tile(self, w, nt, tile=None):
         """wsplit: weight tile w (nt tiles per expert) -> its tile in the split layout (``locality.split_tile``)."""
         if self.wsplit == 0:
             return w
         h = nt // 2
+        if self.interleave_domains:
+            # nt is even, so the low bit selects the domain.
+            return (w >> 1) + (w & 1) * (self.wsplit * h)
+        if self.mx and not self.two_cta and self.wslots == 1:
+            # Reuse the scheduler's column instead of dividing w again.
+            # w - n is the expert's base before halving its stride.
+            assert tile is not None and self.tnt == nt
+            n = tile % nt
+            delta = cutlass.select_(n >= h, (self.wsplit - 1) * h, 0)
+            return ((w - n) >> 1) + n + delta
         n = w % nt
         return ((n // h) * self.wsplit + w // nt) * h + n % h
 
@@ -4537,9 +4633,21 @@ class GroupedGemm:
         blocks = 128 // cols
         sf_type = cutlass.Uint16 if self.gated else Uint32
         tile_idx = Int32(0)
-        tile = self._die_first(st, bidx, num_tiles)
+        # Each domain owns half of every row block. Walk its local
+        # ranks directly so the epilogue divides only once per tile.
+        nt = self.nt
+        tile, step, start = bidx, grid, Int32(0)
+        if cutlass.const_expr(self.die):
+            assert self.tnt == self.nt and self.nt % 2 == 0
+            sd = st.sDie.get_tensor(cute.make_layout(2))
+            d = sd[0]
+            g0 = self._die_g0(grid)
+            nt = self.nt // 2
+            tile, step = sd[1], cutlass.select_(d == 0, g0, grid - g0)
+            num_tiles = num_tiles // 2
+            start = d * nt
         while tile < num_tiles:
-            mb, nb = tile // self.nt, tile % self.nt
+            mb, nb = tile // nt, tile % nt + start
             if cutlass.const_expr(self.two_cta):
                 mb = 2 * mb + rank
             row = mb * 128 + r
@@ -4600,7 +4708,7 @@ class GroupedGemm:
                 offset = (Int64(mb) * (width // 128) + first // 4) * 512
                 offset += 16 * (r % 32) + 4 * (r // 32) + first % 4
                 st_global(osf.toint() + offset, codes, sf_type, blocks)
-            tile = self._die_step(st, tile, grid, num_tiles)
+            tile += step
             tile_idx += 1
 
     @cute.jit
@@ -5367,7 +5475,10 @@ class GroupedGemm:
         if cutlass.const_expr(self.check_active):
             claiming = self._claiming(num_tiles, grid, counts)
         while tile < num_tiles:
-            mb, nb = self.row_blocks * (tile // self.tnt), tile % self.tnt
+            mb = self.row_blocks * (tile // self.tnt)
+            nb = tile % self.tnt
+            if cutlass.const_expr(self.interleave_domains):
+                nb = (nb % 2) * (self.nt // 2) + nb // 2
             if cutlass.const_expr(self.wm2):
                 if cutlass.const_expr(self.split_columns):
                     nb = 2 * nb + part

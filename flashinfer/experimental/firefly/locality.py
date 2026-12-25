@@ -99,7 +99,7 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
 def is_split(t: torch.Tensor) -> bool:
     """Whether ``t`` (a ``localize_tensor`` result) has its first half in die 0's memory and its second in die 1's."""
     n = t.numel() * t.element_size()
-    if t.dim() != 4 or n == 0 or n % 2:
+    if t.dim() not in (4, 5) or n == 0 or n % 2:
         return False
     p = t.data_ptr()
     return (

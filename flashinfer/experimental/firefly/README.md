@@ -23,16 +23,52 @@ Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
 | Weights | Register the result of `prepare_weights` under `"firefly_mxfp8_mxfp4"`. The inputs are canonical BF16 experts with gated W1 in up, gate order. The view holds E2M1 values and one UE8M0 scale per 32 values. |
 | Activations | Plain `SwiGLU()` or `ReLU2()`. The intermediate is rounded to BF16 and quantized to MXFP8 before the down projection. |
 | Routing and output | Both precomputed routing modes, local expert subsets, PDL, the same shape rules and both BF16 finalize modes as NVFP4 |
-| Unsupported | Per-token scales, swizzled input scales, checkpoint views, locality placement, split weights, fused shared experts, in-kernel routing and unfinalized output |
+| Unsupported | Per-token scales, swizzled input scales, checkpoint views, fused shared experts, in-kernel routing and unfinalized output |
 
 Use `prepare_activations` for CUDA BF16 input.
 
-Each projection shares one packed weight tensor across batch sizes.
+Each projection shares a packed weight layout across batch sizes.
 For K > 1408 the values occupy `[E, K/128, N, 64]` bytes, with the same
 K slice of consecutive output rows adjacent. Shorter rows occupy
 `[E, N, K/2]` bytes. The scale layout is unchanged. Repack previously
 prepared long rows with `prepare_weights` before use. The backend checks
 the expected shape and rejects incompatible views.
+
+For devices with two locality domains, pass `localize="split"` or
+`localize=True` to `prepare_weights` to place the first and second halves
+of the output rows on separate domains. Each eligible projection keeps
+a single copy. The domain index precedes the expert index and each
+domain stores N/2 rows in every K slice. The corresponding 128-row
+scale blocks follow the same partition. With `localize="copy"`, the
+ordinary tensors are also retained for launches without domain affinity.
+The default is `False` (ordinary placement). A projection stays ordinary
+if either half lacks whole 256-row tiles, the total weight size cannot
+reach the scheduling threshold at any batch size, or placement fails.
+
+Each grouped projection decides independently whether to schedule rows
+of weights on their home domain. Ranking the CTAs takes time, so small
+weight sets and short batches can keep the ordinary order. With a
+single copy those launches still address the split layout. The single-CTA
+weight-major first projection interleaves the two halves to balance
+the first wave. Direct launches skip ranking and alternate the halves
+when reading a single split copy. With both copies, launches without
+affinity use ordinary weights.
+
+The token-major first projection divides its static grid equally between
+domains, as do overlapping column pairs that share activation tiles.
+This balances the lengths of the two lists even when the SM counts
+differ. After a token-major first projection, a sufficiently deep
+weight-major down projection also divides the grid evenly to keep
+both domains near the same activation rows. When a column pair
+straddles the boundary, successive row blocks alternate which domain
+takes it.
+
+Prepare localized weights outside CUDA graph capture. Retain the view
+for the lifetime of every graph that uses it. In-place updates must
+update every tensor in the view, including both copies of the values
+and scales when present. The next localized allocation releases dropped
+storage on the device. Call `flashinfer.locality_domain.release_deferred`
+outside capture to reclaim it explicitly.
 
 On 16-row tiles, if both projections can claim work even for tightly
 packed routes over a full expert set, the gate/up projection publishes

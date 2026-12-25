@@ -2870,8 +2870,9 @@ class FireflyMxfp8Mxfp4Config:
     SM100 and SM103, plain SwiGLU or ReLU2 and a finalized BF16 output.
     E4M3 activations use linear UE8M0 scales (uint8 or raw float8_e4m3fn
     bytes) per 32 values. The intermediate is rounded to BF16, then
-    quantized to MXFP8. Prepare ordinary weights from BF16 experts.
-    Checkpoint views, split weights and locality placement are unsupported.
+    quantized to MXFP8. Prepare weights from BF16 experts, optionally
+    placing each half of the output columns in a separate locality domain.
+    Checkpoint views are unsupported.
     """
 
     @classmethod
@@ -2910,8 +2911,18 @@ class FireflyMxfp8Mxfp4Config:
         intermediate_size: int,
         activation: Optional[ActivationConfig] = None,
         device=None,
+        localize: Union[bool, str] = False,
     ):
-        """Quantize canonical BF16 experts and interleave the gated projection."""
+        """Quantize canonical BF16 experts and interleave the gated projection.
+
+        With two locality domains, ``localize="split"`` (or True) places
+        half of each expert's output rows and scales on each domain.
+        ``"copy"`` retains the ordinary layout as well. A projection
+        too small to use domain scheduling or incompatible with
+        splitting keeps its ordinary layout. The default
+        is ordinary placement. Prepare outside graph capture and
+        retain the weights for the lifetime of any graph using them.
+        """
         from ..experimental.firefly.weights import prepare_mxfp4_view
 
         FireflyMxfp8Mxfp4Config._quant(quant)
@@ -2923,6 +2934,7 @@ class FireflyMxfp8Mxfp4Config:
             intermediate_size=intermediate_size,
             activation=activation,
             device=device,
+            localize=localize,
         )
 
 

@@ -350,6 +350,21 @@ def check_nvfp4_4over6(setting):
         )
 
 
+def _localize_mode(localize, device):
+    """Resolve the requested placement only if SMs can be mapped to domains."""
+    if localize is False or localize is None:
+        return False
+    if localize is True:
+        localize = "split"
+    if localize not in ("copy", "split"):
+        raise ValueError(f"localize={localize!r}: 'copy', 'split', True or False")
+    from . import locality
+
+    if not locality.supported(device) or locality.sm_table(device) is None:
+        return False
+    return localize
+
+
 def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     """``w`` with its gate/up and down weights (and their block scales) also, or only, in the split layout of
     ``locality.localize_tensor`` (``[2, E, N / 2, ...]``: each expert's first N / 2 rows in die 0's memory, the second
@@ -379,14 +394,8 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     released by ``locality.release_deferred`` once they are gone."""
     from . import locality, schedule_die
 
-    if localize is False or localize is None:
-        return w
-    if localize is True:
-        localize = "split"
-    if localize not in ("copy", "split"):
-        raise ValueError(f"localize={localize!r}: 'copy', 'split', True or False")
-    dev = w.w1.device
-    if not locality.supported(dev) or locality.sm_table(dev) is None:
+    localize = _localize_mode(localize, w.w1.device)
+    if not localize:
         return w
     if (
         localize == "split"
@@ -539,6 +548,52 @@ def _store_mx_values(dst, values, gate_up):
         dst.copy_(values)
 
 
+MX_FIELDS = ("w1", "w1_sf", "w2", "w2_sf", "w1d", "w1d_sf", "w2d", "w2d_sf")
+
+
+def mx_weight_args(view, gated):
+    """Validate the MX view schema before packing the optional split copies."""
+    if (
+        view.get("gated") != gated
+        or set(view) - {"gated", *MX_FIELDS}
+        or any(not isinstance(view.get(k), torch.Tensor) for k in MX_FIELDS[:4])
+    ):
+        raise ValueError("Expected matching Firefly MXFP4 weight view")
+    for name in ("w1d", "w2d"):
+        q, sf = view.get(name), view.get(name + "_sf")
+        if not (
+            (q is None and sf is None)
+            or (isinstance(q, torch.Tensor) and isinstance(sf, torch.Tensor))
+        ):
+            raise ValueError(f"{name} and its scales must be supplied together")
+    return tuple(view.get(k) for k in MX_FIELDS)
+
+
+def _mx_split(e, n, k, device, up, copy):
+    """Allocate both values and scales on the same domains, or neither."""
+    from . import locality, schedule_die
+
+    l2 = getattr(torch.cuda.get_device_properties(device), "L2_cache_size", 0)
+    if not l2 or n % 512:
+        return None
+    # Skip placement if even visiting every expert cannot reach the threshold.
+    size = e * (n // 2) * k
+    minimum = min(
+        schedule_die.mx_die_min_bytes(l2, up, long, copy) for long in (False, True)
+    )
+    if size < minimum:
+        return None
+    q = locality.split_empty(size // 2, size // 2, device)
+    if q is None:
+        return None
+    sf = locality.split_empty(size // 32, size // 32, device)
+    if sf is None:
+        del q
+        locality.release_deferred(device)
+        return None
+    return q.view(2, *mx_weight_shape(e, n // 2, k)), sf.view(2, e, n // 2, k // 32)
+
+
 def prepare_mxfp4_view(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
@@ -548,13 +603,17 @@ def prepare_mxfp4_view(
     intermediate_size: int,
     activation=None,
     device=None,
+    localize=False,
 ) -> dict:
     """Pack E2M1 weights and swizzled UE8M0 scales, one per 32 values.
 
-    Both projections store one copy for all batch sizes. Long rows use
+    Both projections share a layout across batch sizes. Long rows use
     [E, K/128, N, 64] bytes so a K128 tile reads consecutive rows.
     Short rows retain [E, N, K/2] bytes. Scale order is unchanged.
+    Splitting adds a leading domain dimension and halves N in every
+    slice. Keep the tensors alive until all graphs using them are gone.
     """
+    from . import locality
     from flashinfer import SfLayout, mxfp4_quantize
 
     from .activation import ReLU2, SwiGLU, as_activation
@@ -576,11 +635,28 @@ def prepare_mxfp4_view(
     if device is None:
         device = w1_bf16.device if w1_bf16.is_cuda else torch.device("cuda")
 
-    def pack(source, gate_up):
+    view = dict(gated=gated)
+
+    def pack(name, source, gate_up):
         # Bound temporary memory independently of the total number of experts.
         _, rows, k = source.shape
-        q = torch.empty(mx_weight_shape(e, rows, k), device=device, dtype=torch.uint8)
-        sf = torch.empty((e, rows, k // 32), device=device, dtype=torch.uint8)
+        split = (
+            _mx_split(e, rows, k, device, name == "w1", mode == "copy")
+            if mode
+            else None
+        )
+        ordinary = split is None or mode == "copy"
+        q = torch.empty(
+            mx_weight_shape(e if ordinary else min(e, 16), rows, k),
+            device=device,
+            dtype=torch.uint8,
+        )
+        if ordinary:
+            sf = torch.empty((e, rows, k // 32), device=device, dtype=torch.uint8)
+            view[name], view[name + "_sf"] = q, sf
+        if split is not None:
+            key = name + "d" if ordinary else name
+            view[key], view[key + "_sf"] = split
         for first in range(0, e, 16):
             chunk = _mx_source(source[first : first + 16].to(device))
             values, scales = mxfp4_quantize(
@@ -588,13 +664,26 @@ def prepare_mxfp4_view(
             )
             values = values.view(torch.uint8).reshape(-1, rows, k // 2)
             scales = scales.view(torch.uint8).reshape(-1, rows, k // 32)
-            _store_mx_values(q[first : first + 16], values, gate_up)
+            dst = q[first : first + 16] if ordinary else q[: len(chunk)]
+            _store_mx_values(dst, values, gate_up)
             if gate_up:
                 scales = interleave_gate_up(swap_halves(scales))
-            sf[first : first + 16].copy_(_swizzle_bytes(scales))
-        return q, sf
+            scales = _swizzle_bytes(scales)
+            if ordinary:
+                sf[first : first + 16].copy_(scales)
+            if split is not None:
+                # Each 128-row scale atom stays contiguous. Split the
+                # same row axis after interleaving, including sliced K.
+                for buf, src in zip(split, (dst, scales), strict=True):
+                    halves = src.unflatten(-2, (2, rows // 2)).movedim(-3, 0)
+                    buf[:, first : first + 16].copy_(halves)
 
     with torch.cuda.device(device):
-        w1, w1_sf = pack(w1_bf16, gated)
-        w2, w2_sf = pack(w2_bf16, False)
-    return dict(w1=w1, w1_sf=w1_sf, w2=w2, w2_sf=w2_sf, gated=gated)
+        if localize and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Prepare localized weights outside CUDA graph capture")
+        if localize:
+            locality.release_deferred(device)
+        mode = _localize_mode(localize, device)
+        pack("w1", w1_bf16, gated)
+        pack("w2", w2_bf16, False)
+    return view

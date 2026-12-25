@@ -5877,9 +5877,10 @@ class _FireflyRunner(MoERunner):
 
     def _build(self) -> None:
         from ..api_logging import warn_experimental_backend_once
-        from ..experimental.firefly.weights import KernelWeights
+        from ..experimental.firefly.weights import MX_FIELDS, KernelWeights
 
         self._kernel_weights = KernelWeights
+        self._mx_fields = MX_FIELDS
         warn_experimental_backend_once("fused_moe", self.backend_key)
 
     def _moe_for(self, hidden_size: int) -> Any:
@@ -5943,21 +5944,15 @@ class _FireflyRunner(MoERunner):
                 or sf.dtype not in (torch.float8_e4m3fn, torch.uint8)
             ):
                 raise ValueError("Expected MXFP8 [M,H] with linear UE8M0 [M,H/32]")
-            if (
-                set(v) != {"w1", "w1_sf", "w2", "w2_sf", "gated"}
-                or v["gated"] != self.config.activation.is_gated
-            ):
-                raise ValueError("Expected matching Firefly MXFP4 weight view")
+            from ..experimental.firefly.weights import mx_weight_args
+
             return [
                 q,
                 sf,
                 None,
                 act.topk_ids,
                 act.topk_weights,
-                v["w1"],
-                v["w1_sf"],
-                v["w2"],
-                v["w2_sf"],
+                *mx_weight_args(v, self.config.activation.is_gated),
                 q.new_empty(q.shape, dtype=torch.bfloat16),
             ]
         per_token = bool(self.config.quant.per_token_scale)
@@ -6014,10 +6009,7 @@ class _FireflyRunner(MoERunner):
         moe = self._moe_for(q.shape[1] if self.mx else q.shape[1] * 2)
         weights = (
             dict(
-                w1=w[0],
-                w1_sf=w[1],
-                w2=w[2],
-                w2_sf=w[3],
+                zip(self._mx_fields, w, strict=True),
                 gated=self.config.activation.is_gated,
             )
             if self.mx

@@ -100,6 +100,85 @@ def test_mx_weight_view(gated, h, inter):
         prepare_mxfp4_view(w1.byte(), w2, **kwargs)
 
 
+@pytest.mark.parametrize("h,inter", [(2048, 1536), (3072, 1024)])
+def test_mx_split_weights(monkeypatch, h, inter):
+    """The row axis splits after slicing and interleaving, including the final chunk."""
+    from flashinfer.experimental.firefly import locality, schedule_die
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.experimental.firefly.weights import prepare_mxfp4_view
+
+    e = 17
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    w1, w2 = [
+        torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+        for n, k in ((2 * inter, h), (h, inter))
+    ]
+
+    def pack(mode):
+        return prepare_mxfp4_view(
+            w1,
+            w2,
+            num_local_experts=e,
+            hidden_size=h,
+            intermediate_size=inter,
+            localize=mode,
+        )
+
+    with pytest.raises(ValueError, match="localize"):
+        pack("other")
+    ordinary = pack(False)
+    layer = CuteMoE(e, 4, h, inter, max_tokens=32, mx=True, per_token_scale=False)
+    monkeypatch.setattr(locality, "supported", lambda device: True)
+    monkeypatch.setattr(locality, "sm_table", lambda device: None)
+    assert all(
+        torch.equal(ordinary[k], v) for k, v in pack(True).items() if k != "gated"
+    )
+
+    # Emulate successful allocation without requiring two physical domains.
+    # A split layout in ordinary memory must not select the domain schedule.
+    monkeypatch.setattr(locality, "sm_table", lambda device: object())
+    monkeypatch.setattr(locality, "pointer_domain", lambda ptr: -1)
+
+    def allocate(a, b, device):
+        return torch.empty(a + b, dtype=torch.uint8, device=device)
+
+    monkeypatch.setattr(locality, "split_empty", allocate)
+
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 1 << 30)
+    assert not any(layer._weights(pack(True))[2])
+    assert "w1d" not in pack("copy")
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 1)
+    split, copy = pack(True), pack("copy")
+    assert tuple(layer._weights(split)[2]) == (False, False, True, True)
+    assert not any(layer._weights(copy)[2])
+    for name in ("w1", "w2"):
+        for suffix in ("", "_sf"):
+            key = name + suffix
+            expected = torch.stack(ordinary[key].chunk(2, dim=-2))
+            assert torch.equal(split[key], expected)
+            assert torch.equal(copy[name + "d" + suffix], expected)
+            assert torch.equal(copy[key], ordinary[key])
+    with pytest.raises(ValueError, match="w1d"):
+        layer._weights(dict(copy, w1d_sf=None))
+    with pytest.raises(ValueError, match="w1"):
+        layer._weights(dict(split, w1_sf=ordinary["w1_sf"]))
+    with pytest.raises(ValueError, match="w2d"):
+        layer._weights(dict(copy, w2=split["w2"], w2_sf=split["w2_sf"]))
+
+    # A failed scale allocation must roll back the pair, not the other projection.
+    def partial(a, b, device):
+        if a == e * inter * h // 32:
+            return None
+        return allocate(a, b, device)
+
+    monkeypatch.setattr(locality, "split_empty", partial)
+    mixed = pack("split")
+    assert tuple(layer._weights(mixed)[2]) == (False, False, False, True)
+    for suffix in ("", "_sf"):
+        assert torch.equal(mixed["w1" + suffix], ordinary["w1" + suffix])
+        assert torch.equal(mixed["w2" + suffix], split["w2" + suffix])
+
+
 def test_mx_input_views():
     from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config
 
@@ -196,9 +275,16 @@ def test_mx_scan_counts(experts):
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("pdl", [False, True])
-@pytest.mark.parametrize("h,inter", [(512, 384), (1536, 1664)])
-def test_mx_routes_and_replay(gated, fused, pdl, h, inter):
+@pytest.mark.parametrize(
+    "h,inter,localize", [(512, 384, False), (1536, 1664, False), (2048, 2048, True)]
+)
+def test_mx_routes_and_replay(gated, fused, pdl, h, inter, localize, monkeypatch):
     import flashinfer.fused_moe as F
+    from flashinfer.experimental.firefly import schedule_die
+
+    if localize:
+        # Exercise placement and scheduling with small test weights.
+        monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 1)
 
     gen = torch.Generator(device="cuda").manual_seed(24)
     experts, topk = 8, 4
@@ -235,6 +321,7 @@ def test_mx_routes_and_replay(gated, fused, pdl, h, inter):
             w1,
             w2,
             quant=quant,
+            localize=localize,
             num_local_experts=local,
             hidden_size=h,
             intermediate_size=inter,
@@ -288,7 +375,8 @@ def test_mx_routes_and_replay(gated, fused, pdl, h, inter):
                 scores.copy_(rand(m, topk).sigmoid())
                 ids[0].fill_(-1)
                 scores[0].fill_(float("nan"))
-                if step == 2:
+                # Replay a nonempty shard again after skipping every route.
+                if step == 1:
                     ids.fill_(experts)
                 graph.replay()
                 check(output)
@@ -343,10 +431,14 @@ def test_mx_contract():
         runner.pack_inputs(F.MoEActivationPack(q, sf, ids, scores), pack)
 
 
-@pytest.mark.parametrize("h,inter,topk", [(768, 640, 10), (1536, 1664, 3)])
-def test_mx_replay_weight_descriptors(h, inter, topk):
+@pytest.mark.parametrize(
+    "h,inter,topk,localize",
+    [(768, 640, 10, False), (1536, 1664, 3, False), (2048, 2048, 3, "copy")],
+)
+def test_mx_replay_weight_descriptors(h, inter, topk, localize, monkeypatch):
     """Alternate direct and grouped graphs with distinct and reused weight addresses."""
     import flashinfer.fused_moe as F
+    from flashinfer.experimental.firefly import schedule_die
     from flashinfer.experimental.firefly.moe import shared_moe
     from flashinfer.fused_moe.runners import FireflyMxfp8Mxfp4Runner
 
@@ -364,6 +456,10 @@ def test_mx_replay_weight_descriptors(h, inter, topk):
     runner = FireflyMxfp8Mxfp4Runner(cfg, torch.device("cuda"))
     runner.check_support()
     runner.build()
+    if localize:
+        # Exercise placement and scheduling with small test weights.
+        monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 1)
+
     gen = torch.Generator(device="cuda").manual_seed(75)
 
     def rand(*dims):
@@ -377,6 +473,7 @@ def test_mx_replay_weight_descriptors(h, inter, topk):
             w1,
             w2,
             num_local_experts=e,
+            localize=localize,
             hidden_size=h,
             intermediate_size=inter,
         )
@@ -407,7 +504,8 @@ def test_mx_replay_weight_descriptors(h, inter, topk):
                 assert (out.float() - ref).norm() < 0.005 * ref.norm()
 
         check()
-        for name in ("w1", "w1_sf", "w2", "w2_sf"):
+        # Direct and grouped calls can read different copies.
+        for name in views[0].keys() - {"gated"}:
             views[0][name].copy_(views[1][name])
         refs[0] = refs[1]
         check()
@@ -1459,6 +1557,87 @@ def test_mx_fixed_row_order(h, pdl, fused):
     assert up.row_blocks == down.row_blocks == 1
 
 
+@pytest.fixture
+def split_domains(monkeypatch):
+    from flashinfer.experimental.firefly import locality
+
+    # All CTAs start on the first domain. Excess ranks use the second.
+    table = locality.SmTable((0,) * 8, (1, 3))
+    monkeypatch.setattr(locality, "supported", lambda device: True)
+    monkeypatch.setattr(locality, "sm_table", lambda device: table)
+    monkeypatch.setattr(locality, "is_split", lambda tensor: True)
+
+
+@pytest.mark.parametrize("inter", [2048, 3072, 4096])
+def test_mx_split_wide_down(split_domains, monkeypatch, inter):
+    """Replay both quota policies on the same uneven domain map."""
+    from flashinfer.experimental.firefly import schedule_die
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 0)
+    ops = _check_routed_scales(
+        128, 4544, 2048, inter, False, True, False, gated=False, split=True
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.two_cta and up.token_major and up.even_domains
+    assert down.die and down.row_blocks == 2
+    assert down.even_domains == (down.kt >= 3 * down.stages)
+
+
+def test_mx_split_token_up(split_domains, monkeypatch):
+    """Exercise six column tiles per domain and a single-CTA gather."""
+    from flashinfer.experimental.firefly import schedule_die
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 0)
+    ops = _check_routed_scales(
+        128, 4096, 2048, 1536, False, True, paired=False, split=True
+    )
+    up = next(op for op in ops if isinstance(op, GroupedGemm))
+    assert up.token_major and not up.two_cta and up.even_domains
+    assert up.x_gather and up.regs_worker == 48 and up.nt == 12
+
+
+@pytest.mark.parametrize("inter, equal", [(3584, False), (4096, False), (4096, True)])
+def test_mx_split_single_row_down(split_domains, monkeypatch, inter, equal):
+    """Keep both lists aligned for a deep down projection after a token-major grid."""
+    from flashinfer.experimental.firefly import locality, schedule_die
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    if equal:
+        table = locality.SmTable((0,) * 8, (2, 2))
+        monkeypatch.setattr(locality, "sm_table", lambda device: table)
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 0)
+    ops = _check_routed_scales(
+        64, 6144, 2048, inter, False, True, paired=False, split=True
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.token_major and up.die
+    assert down.die and down.wm2 and down.row_blocks == 1
+    assert down.even_domains == (not equal and down.kt >= 4 * down.stages)
+
+
+def test_mx_split_column_replay(split_domains):
+    """Cross the column boundary and exercise both static lists even on a single domain."""
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    ops = _check_routed_scales(
+        256,
+        8192,
+        4608,
+        2304,
+        False,
+        pdl=True,
+        paired=False,
+        check_rows=True,
+        pair_columns=True,
+        split=True,
+    )
+    pairs = [op for op in ops if isinstance(op, GroupedGemm) and op.mx_pair_columns]
+    assert {op.act for op in pairs} == {True, False}
+    assert all(op.die and op.tnt % 2 for op in pairs)
+
+
 def _check_routed_scales(
     e,
     m,
@@ -1474,6 +1653,7 @@ def _check_routed_scales(
     out=None,
     pair_columns=False,
     fixed_order=False,
+    split=False,
 ):
     from flashinfer.experimental.firefly import moe
 
@@ -1507,6 +1687,9 @@ def _check_routed_scales(
         columns = torch.tensor([1, -3, 6, -8], device="cuda")
         columns = columns.repeat_interleave(128).repeat(h // 512)
     weights = _repeated_weights(e, h, inter, gated, columns)
+    if split:
+        for name in ("w1", "w1_sf", "w2", "w2_sf"):
+            weights[name] = torch.stack(weights[name].chunk(2, dim=-2))
     q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
     sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
     row = torch.arange(m, device="cuda")[:, None]
@@ -1665,7 +1848,7 @@ def _check_routed_scales(
             scales = _unswizzle(raw)[:, : g["bm"]].flatten(0, 1)
             assert torch.equal(scales[routed], sf[tokens])
     torch.cuda.current_stream().wait_stream(stream)
-    plan = layer.plan(m)
+    plan = layer.plan(m, local=layer._weights(weights)[2])
     ops = {id(compiled): op for op, compiled in moe._COMPILED.values()}
     launches = [ops[id(compiled)] for compiled, _ in plan.launches]
     if not g["long"] and g["gather_input"]:
