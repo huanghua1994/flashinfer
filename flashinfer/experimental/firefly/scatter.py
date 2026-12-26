@@ -79,14 +79,15 @@ def store_chunks(
 def zero_row(
     y_ptr: cute.Pointer, token, tp, H: cutlass.Constexpr, TH: cutlass.Constexpr
 ):
-    """Thread tp of TH: zero the token's BF16 output row [H] (16-byte chunks tp + TH j)."""
-    NC = H // 8
+    """Thread tp of TH: zero the token's output row [H] (16-byte chunks tp + TH j)."""
+    width = 4 if y_ptr.dtype is Float32 else 2
+    NC = H * width // 16
     z = cute.make_rmem_tensor((4,), Uint32)
     z.fill(0)
     zv = z.load().ir_value()
     store_chunks(
         st_v4,
-        y_ptr.toint() + Int64(token) * (H * 2),
+        y_ptr.toint() + Int64(token) * (H * width),
         [zv] * ((NC + TH - 1) // TH),
         tp,
         TH,

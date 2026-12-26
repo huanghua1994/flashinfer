@@ -27,8 +27,8 @@ pytest.importorskip("cutlass")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="Firefly MX needs SM100 or SM103",
+    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)),
+    reason="Firefly MX needs SM100, SM103 or SM107",
 )
 
 
@@ -279,6 +279,55 @@ def test_mx_scan_counts(experts):
     "h,inter,localize", [(512, 384, False), (1536, 1664, False), (2048, 2048, True)]
 )
 def test_mx_routes_and_replay(gated, fused, pdl, h, inter, localize, monkeypatch):
+    _check_routes_and_replay(gated, fused, pdl, h, inter, localize, monkeypatch, 8, 4)
+
+
+@pytest.mark.parametrize(
+    "topk,local,fused,fp32",
+    [
+        (12, 32, True, False),
+        (13, 32, True, True),
+        (16, 12, True, False),
+        (16, 32, False, False),
+    ],
+)
+def test_mx_fused_accumulation_limit(topk, local, fused, fp32):
+    from flashinfer.experimental.firefly.moe import CuteMoE
+
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("FP32 fused accumulation needs SM107")
+    layer = CuteMoE(
+        32,
+        topk,
+        2048,
+        2048,
+        max_tokens=4096,
+        local_num_experts=local,
+        activation=SwiGLU(),
+        use_fused_finalize=fused,
+        per_token_scale=False,
+        mx=True,
+    )
+    assert layer.sum_f32 == fp32
+    if fp32:
+        g = layer._geometry(4096)
+        assert g["long"] and g["wm_dn"]
+        assert not g["two"] or g["mx_wide"]
+
+
+@pytest.mark.parametrize(
+    "gated,pdl,topk", [(True, True, 15), (True, True, 24), (False, False, 31)]
+)
+def test_mx_fused_accumulation(gated, pdl, topk, monkeypatch):
+    """Replay high fan-in launches with valid, empty and partially local routes."""
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("FP32 fused accumulation needs SM107")
+    _check_routes_and_replay(gated, True, pdl, 512, 512, True, monkeypatch, 48, topk)
+
+
+def _check_routes_and_replay(
+    gated, fused, pdl, h, inter, localize, monkeypatch, experts, topk
+):
     import flashinfer.fused_moe as F
     from flashinfer.experimental.firefly import schedule_die
 
@@ -287,8 +336,7 @@ def test_mx_routes_and_replay(gated, fused, pdl, h, inter, localize, monkeypatch
         monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 1)
 
     gen = torch.Generator(device="cuda").manual_seed(24)
-    experts, topk = 8, 4
-    local, offset = (experts, 0) if gated else (4, 2)
+    local, offset = (experts, 0) if gated else (experts // 2, experts // 4)
     act = SwiGLU() if gated else ReLU2()
     cfg = F.FireflyMxfp8Mxfp4Config()
     quant = F.QuantConfig(weight=F.QuantFormat.MXFP4, activation=F.QuantFormat.MXFP8)
@@ -353,7 +401,8 @@ def test_mx_routes_and_replay(gated, fused, pdl, h, inter, localize, monkeypatch
                     out[ref.eq(0).all(-1)], ref[ref.eq(0).all(-1)].bfloat16()
                 )
                 err = (out.float() - ref).norm() / ref.norm().clamp_min(1e-8)
-                assert err < (0.0065 if fused else 0.005), (m, err.item())
+                limit = 0.003 if min(topk, local) > 12 else 0.0065 if fused else 0.005
+                assert err < limit, (m, err.item())
 
             check(layer(pack, weights))
             assert layer.winner_backend == "firefly_mxfp8_mxfp4"
@@ -393,7 +442,7 @@ def test_mx_contract():
 
     backend = F.FireflyMxfp8Mxfp4Config()
     assert backend.supported(100) and backend.supported(103)
-    assert not backend.supported(107)
+    assert backend.supported(107) and not backend.supported(120)
     quant = F.QuantConfig(weight=F.QuantFormat.MXFP4, activation=F.QuantFormat.MXFP8)
     cfg = F.MoEConfig(
         routing=F.RoutingConfig(num_experts=4, top_k=2),
@@ -690,6 +739,74 @@ def test_mx_paired_projections(e, h, inter, fused):
         assert torch.equal(values[order], expected.view(torch.uint8))
         assert torch.equal(actual[order // bm, order % bm], scale)
         assert (actual != 255).sum() == m * (inter // 32)
+
+
+@pytest.mark.parametrize(
+    "h,inter", [(512, 384), (1536, 1536), (8448, 512), (512, 6144), (3072, 6144)]
+)
+def test_mx_relu_direct(h, inter):
+    """Check natural row order and all four scale bytes of each direct tile."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.experimental.firefly.weights import prepare_mxfp4_view
+
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("Direct ReLU2 needs SM107")
+    layer = CuteMoE(
+        2,
+        1,
+        h,
+        inter,
+        max_tokens=2,
+        activation=ReLU2(),
+        use_fused_finalize=False,
+        per_token_scale=False,
+        mx=True,
+    )
+    sched = layer._geometry(2)["s"]
+    assert sched.direct
+    # Each grid fits a single CTA per SM. Exercise both deep pipelines
+    # and the shorter down pipeline that shares space with gate/up.
+    block = (layer.cta_smem - 2048) // (11 * 1024)
+    shared = (layer.sm_bytes // 2 - 2048) // (11 * 1024)
+    assert sched.gate_up.stages == min(h // 128, block)
+    limit = block if inter // 128 > 2 * block else shared
+    assert sched.down.stages == min(inter // 128, limit)
+    cols = torch.arange(h, device="cuda")
+    row = torch.arange(inter, device="cuda")
+    value = torch.exp2(((row // 32) % 7 - 3).float())
+    value = torch.where(row % 2 == 0, value, -value)
+    factor = torch.stack((value, -value))
+    w1 = torch.zeros(2, inter, h, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.zeros(2, h, inter, device="cuda", dtype=torch.bfloat16)
+    # Round-robin the nonzero column across K tiles, including refills.
+    src = (row * 128 + row // (h // 128)) % h
+    dst = (cols * 128 + cols // (inter // 128)) % inter
+    w1[:, row, src] = factor.bfloat16()
+    w2[:, cols, dst] = 1
+    view = prepare_mxfp4_view(
+        w1,
+        w2,
+        num_local_experts=2,
+        hidden_size=h,
+        intermediate_size=inter,
+        activation=ReLU2(),
+    )
+    raw = layer.ws.view("mid_sf", (2, 128, inter // 32))
+    raw.fill_(255)
+    out = layer(
+        torch.ones(2, h, device="cuda").to(torch.float8_e4m3fn),
+        torch.full((2, h // 32), 127, device="cuda", dtype=torch.uint8),
+        None,
+        view,
+        topk_ids=torch.arange(2, device="cuda", dtype=torch.int32)[:, None],
+        topk_weights=torch.ones(2, 1, device="cuda"),
+    )
+    mid = factor.relu().square()
+    expected, scale = _quant8(mid)
+    assert torch.equal(out, mid[:, dst].bfloat16())
+    assert torch.equal(layer.ws.view("mid", (2, inter)), expected.view(torch.uint8))
+    assert torch.equal(_unswizzle(raw)[:, 0], scale)
+    assert (raw != 255).sum() == 2 * (inter // 32)
 
 
 def test_mx_nvfp4_direct_replay():
@@ -1122,22 +1239,28 @@ def test_mx_relu_pair_padding(fused, local):
 @pytest.mark.parametrize(
     "e,m,h,inter,fused,wide,wpair",
     [
-        (192, 1153, 4096, 2048, False, False, False),
-        (192, 1153, 5120, 2048, False, True, False),
-        (256, 1024, 4096, 512, False, False, False),
-        (256, 1024, 4096, 2048, False, False, True),
-        (256, 1536, 4096, 2048, False, False, True),
-        (256, 1537, 4096, 2048, False, True, False),
-        (256, 1537, 4096, 2048, True, False, False),
-        (256, 1537, 4096, 1920, False, False, False),
-        (256, 1537, 4352, 2048, False, False, True),
-        (256, 1791, 4608, 2304, False, True, False),
+        (None, None, 4096, 2048, False, False, False),
+        (None, None, 5120, 2048, False, True, False),
+        (320, 1280, 4096, 512, False, False, False),
+        (320, 1280, 4096, 2048, False, False, True),
+        (320, 1920, 4096, 2048, False, False, True),
+        (320, 1921, 4096, 2048, False, True, False),
+        (320, 1921, 4096, 2048, True, False, False),
+        (320, 1921, 4096, 1920, False, False, False),
+        (320, 1921, 4352, 2048, False, False, True),
+        (320, 2239, 4608, 2304, False, True, False),
     ],
 )
 def test_mx_short_pair_columns(e, m, h, inter, fused, wide, wpair):
     """Check column sharing across wave, row, K and alignment boundaries."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
+    if e is None:
+        # At five experts per four SMs the down grid crosses 24
+        # waves between eight and ten column groups per expert.
+        sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+        e = (5 * sms + 3) // 4
+        m = 6 * e + 1
     ops = _check_routed_scales(
         e, m, h, inter, fused, True, paired=True, topk=8, pair_columns=wide
     )
@@ -1152,12 +1275,22 @@ def test_mx_short_pair_columns(e, m, h, inter, fused, wide, wpair):
     assert up.trigger_early == (not fused and down.launch_pdl)
 
 
-@pytest.mark.parametrize("m,wide", [(1536, False), (1537, True)])
-def test_mx_short_pair_columns_no_pdl(m, wide):
+@pytest.mark.parametrize("wide", [False, True])
+def test_mx_short_pair_columns_no_pdl(wide):
     from flashinfer.experimental.firefly.gemm import GroupedGemm, use_pdl
 
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    e = (3 * sms + 1) // 2
     ops = _check_routed_scales(
-        256, m, 4096, 2048, False, False, paired=True, topk=8, pair_columns=wide
+        e,
+        6 * e + wide,
+        4096,
+        2048,
+        False,
+        False,
+        paired=True,
+        topk=8,
+        pair_columns=wide,
     )
     up, down = [op for op in ops if isinstance(op, GroupedGemm)]
     assert up.mx_pair_columns and down.mx_pair_columns == wide
@@ -1198,12 +1331,12 @@ def test_mx_gate_column_budget():
     "e,local,inter,fused,pdl,share",
     [
         (192, None, 2048, False, True, False),
-        (256, None, 1920, False, True, False),
-        (256, None, 2048, False, False, True),
-        (256, None, 2304, False, True, True),
-        (256, None, 2304, True, False, True),
-        (256, None, 2048, True, True, True),
-        (512, 256, 2048, False, True, False),
+        (320, None, 1920, False, True, False),
+        (320, None, 2048, False, False, True),
+        (320, None, 2304, False, True, True),
+        (320, None, 2304, True, False, True),
+        (320, None, 2048, True, True, True),
+        (640, 320, 2048, False, True, False),
     ],
 )
 def test_mx_gate_columns(e, local, inter, fused, pdl, share):
@@ -1286,7 +1419,7 @@ def test_mx_paired_gather(fused, pdl, gated):
     """Replay paired gathers across both halves of a 64-row tile."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm, use_pdl
 
-    e, h, inter = (256, 4096, 1152) if gated else (448, 2048, 4096)
+    e, h, inter = (320, 4096, 1152) if gated else (576, 2048, 4096)
     ops = _check_routed_scales(
         e, 8 * e + 1, h, inter, fused, pdl, paired=True, gated=gated
     )
@@ -1299,7 +1432,7 @@ def test_mx_paired_gather(fused, pdl, gated):
         assert up.cta_bm * up.wslots == up.bm
 
 
-@pytest.mark.parametrize("e,h,inter", [(192, 4096, 4096), (448, 2048, 4352)])
+@pytest.mark.parametrize("e,h,inter", [(192, 6144, 4096), (576, 2048, 4352)])
 def test_mx_gate_column_relu_fallback(e, h, inter):
     """Keep one weight slot with too few groups or a partial group."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm
@@ -1329,7 +1462,7 @@ def test_mx_dense_paired_gather(fused, pdl):
     """Check both sides of the half-tile boundary and replay the gathered path."""
     from flashinfer.experimental.firefly.moe import CuteMoE
 
-    e, topk, h, inter = 320, 8, 2048, 512
+    e, topk, h, inter = 384, 8, 2048, 512
     m = 32 * e // topk
     layer = CuteMoE(
         e,
@@ -1355,7 +1488,7 @@ def test_mx_gather_workspace_pdl(first):
     """Switching off prefetch can bring back the full staged input."""
     from flashinfer.experimental.firefly.moe import CuteMoE
 
-    e, topk, h, inter = 320, 8, 2048, 512
+    e, topk, h, inter = 384, 8, 2048, 512
     m = 32 * e // topk
     for pdl in (first, not first):
         layer = CuteMoE(
@@ -1395,13 +1528,13 @@ def test_mx_gather_prefetch_budget():
 
 
 @pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("inter", [1536, 4608])
+@pytest.mark.parametrize("inter", [1536, 6144])
 def test_mx_active_replay(fused, inter):
     """Replay one graph across the claiming threshold and empty expert sets."""
     from flashinfer.experimental.firefly import moe
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
-    e, topk, h, m = 240, 8, 3584, 224
+    e, topk, h, m = 384, 8, 3584, 320
     layer = moe.CuteMoE(
         e,
         topk,
@@ -1450,7 +1583,7 @@ def test_mx_active_replay(fused, inter):
     built = [ops[id(fn)] for fn, _ in layer.plan(m).launches]
     gemms = [op for op in built if isinstance(op, GroupedGemm)]
     assert [op.check_active for op in gemms] == [not fused, True]
-    assert [op.trim_x for op in gemms] == [False, inter == 4608]
+    assert [op.trim_x for op in gemms] == [False, inter == 6144]
 
 
 def _repeated_weights(e, h, inter, gated, columns=None):
@@ -1479,34 +1612,37 @@ def _repeated_weights(e, h, inter, gated, columns=None):
 
 
 @pytest.mark.parametrize(
-    "gated,fused,h,inter,m",
+    "gated,fused,h,inter,tokens_per_expert",
     [
-        (True, False, 5120, 2048, 8192),
-        (True, True, 5120, 2048, 8192),
-        (True, False, 5120, 2048, 8960),
-        (True, True, 5120, 2048, 8960),
-        (True, True, 4096, 2304, 8192),
-        (True, False, 4096, 2304, 16384),
-        (True, False, 5120, 2048, 12288),
-        (True, True, 5120, 2048, 12288),
-        (True, False, 5120, 2048, 16384),
-        (True, False, 5376, 2048, 16384),
-        (True, True, 5376, 2048, 8192),
-        (True, False, 5120, 2432, 8192),
-        (True, False, 5120, 4352, 8192),
-        (True, True, 5120, 2432, 8192),
-        (True, True, 5120, 4352, 8192),
-        (False, False, 1280, 2048, 15360),
-        (False, False, 1280, 2432, 15360),
-        (False, True, 1280, 3200, 15360),
-        (False, True, 1280, 3328, 15360),
+        (True, False, 5120, 2048, 32),
+        (True, True, 5120, 2048, 32),
+        (True, False, 5120, 2048, 35),
+        (True, True, 5120, 2048, 35),
+        (True, True, 4096, 2304, 32),
+        (True, False, 4096, 2304, 64),
+        (True, False, 5120, 2048, 48),
+        (True, True, 5120, 2048, 48),
+        (True, False, 5120, 2048, 64),
+        (True, False, 5376, 2048, 64),
+        (True, True, 5376, 2048, 32),
+        (True, False, 5120, 2432, 32),
+        (True, False, 5120, 4352, 32),
+        (True, True, 5120, 2432, 32),
+        (True, True, 5120, 4352, 32),
+        (False, False, 1280, 2048, 40),
+        (False, False, 1280, 2432, 40),
+        (False, True, 1280, 3200, 40),
+        (False, True, 1280, 3328, 40),
     ],
 )
-def test_mx_row_width_replay(gated, fused, h, inter, m):
+def test_mx_row_width_replay(gated, fused, h, inter, tokens_per_expert):
     """Keep output, inverse and scale rows aligned as the grid width changes."""
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
-    e = 256 if gated else 384
+    if gated and not fused and h % 512 == 0:
+        h = _variable_row_width(h)
+    e = 320 if gated else 576
+    m = tokens_per_expert * e
     ops = _check_routed_scales(
         e, m, h, inter, fused, pdl=True, paired=False, gated=gated, check_rows=True
     )
@@ -1568,6 +1704,176 @@ def split_domains(monkeypatch):
     monkeypatch.setattr(locality, "is_split", lambda tensor: True)
 
 
+def _variable_row_width(h):
+    """Keep both complementary grids and preserve the parity of column pairs."""
+    from flashinfer.experimental.firefly.schedule import mx_fixed_rows
+
+    if get_compute_capability(torch.device("cuda")) == (10, 7):
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        capacity = props.shared_memory_per_block_optin
+        while mx_fixed_rows(h, capacity):
+            h += 1024
+    return h
+
+
+@pytest.mark.parametrize("h", [4096, 5120])
+def test_mx_fixed_column_pairs(h):
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("Fixed column pairs need SM107")
+    e = 320
+    ops = _check_routed_scales(
+        e, 40 * e, h, 2304, False, True, paired=False, fixed_order=True
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    assert up.mx_pair_columns and down.mx_pair_columns
+    assert up.pair_rows == down.pair_rows == 128
+    assert not up.check_rows and not down.check_rows
+
+
+def test_mx_split_budget():
+    from flashinfer.experimental.firefly.schedule_die import mx_die_min_bytes
+
+    l2 = 128 << 20
+    for up in (False, True):
+        for long in (False, True):
+            assert mx_die_min_bytes(l2, up, long, False, True) == l2 // 2
+            assert mx_die_min_bytes(l2, up, long, True, True) == mx_die_min_bytes(
+                l2, up, long, True
+            )
+
+
+def test_mx_direct_stages():
+    from flashinfer.experimental.firefly.schedule import direct_mx_stages
+
+    def depth(
+        blocks, tiles, *, packed=True, down=False, limit=227, relu_l2=None, sms=16
+    ):
+        return direct_mx_stages(
+            1,
+            blocks * 128,
+            tiles * 128,
+            sms,
+            228 * 1024,
+            limit * 1024,
+            packed=packed,
+            down=down,
+            relu_l2=relu_l2,
+        )
+
+    # A packed stage is 11 KiB. Two KiB per CTA cover the remaining storage.
+    assert depth(16, 48) == 20
+    assert depth(17, 48) == 10
+    assert depth(16, 48, limit=211) == 19
+    assert depth(16, 40, down=True) == 10
+    assert depth(16, 41, down=True) == 20
+    assert depth(17, 41, down=True) == 10
+    assert depth(16, 48, packed=False) == 5
+    assert depth(8 * 16, 2) == 2
+    assert depth(8 * 16 + 1, 2) == 0
+
+    # The direct ReLU2 traffic includes both projections and their scales.
+    footprint = 2 * (24 * 128) * (48 * 128) // 32 * 17
+    assert depth(24, 48, down=True, relu_l2=footprint) == 10
+    assert depth(24, 48, down=True, relu_l2=footprint - 1) == 0
+    assert depth(16, 48, down=True, relu_l2=1) == 20
+    assert depth(24, 40, down=True, relu_l2=1) == 0
+    assert depth(24, 39, down=True, relu_l2=1) == 10
+    assert depth(32, 17, down=True, relu_l2=1) == 10
+    assert depth(32, 16, down=True, relu_l2=1) == 0
+
+    # Both grids need multiple CTAs per SM. Only the wider input
+    # needs a separate routing step, regardless of reduction depth.
+    assert depth(64, 34, down=True, relu_l2=1, sms=33) == 10
+    assert depth(66, 34, down=True, relu_l2=1, sms=33) == 0
+
+
+@pytest.mark.parametrize(
+    "h,inter,topk,direct_two", [(3072, 3072, 4, True), (4096, 6144, 2, False)]
+)
+def test_mx_relu_direct_geometry(h, inter, topk, direct_two):
+    from flashinfer.experimental.firefly.moe import CuteMoE
+
+    layer = CuteMoE(
+        32,
+        topk,
+        h,
+        inter,
+        max_tokens=2,
+        activation=ReLU2(),
+        per_token_scale=False,
+        mx=True,
+    )
+    # Exercise only the host planner. Both up grids grow from one to
+    # two CTAs per SM. Both down grids then exceed the SM count and
+    # both weight sets exceed L2, but only one reduction spans 40 tiles.
+    layer.sms = 96
+    layer.sm_bytes = 228 << 10
+    layer.cta_smem = 227 << 10
+    layer.l2_bytes = 64 << 20
+    assert layer._geometry(1)["s"].direct == layer.sm107
+    assert layer._geometry(2)["s"].direct == (layer.sm107 and direct_two)
+
+
+def test_mx_packed_target(monkeypatch):
+    from cutlass import base_dsl
+    from flashinfer.experimental.firefly.gemm import CuTeDSL, mx_formats
+
+    dsl = CuTeDSL._get_dsl()
+    monkeypatch.setattr(dsl, "get_arch_enum", lambda: base_dsl.Arch.sm_100a)
+    with pytest.raises(ValueError, match="sm_107a"):
+        mx_formats(k64=True)
+
+
+def test_mx_packed_contract():
+    from flashinfer.experimental.firefly.direct import DirectGemm
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    with pytest.raises(ValueError, match="Packed MX"):
+        DirectGemm(128, 512, 256, 2, False, 1, mx_k64=True)
+    with pytest.raises(ValueError, match="Direct ReLU2"):
+        DirectGemm(128, 512, 256, 2, True, 1, activation=ReLU2())
+    with pytest.raises(ValueError, match="Packed MX"):
+        GroupedGemm(128, 512, 16, 128, 128, 2, False, mx_k64=True)
+    with pytest.raises(ValueError, match="Packed MX"):
+        GroupedGemm(128, 512, 16, 128, 256, 2, False, mx=True, mx_k64=True)
+    with pytest.raises(ValueError, match="FP32 accumulation"):
+        DirectGemm(128, 512, 256, 2, False, 1, fused_out=True, sum_f32=True)
+    with pytest.raises(ValueError, match="FP32 accumulation"):
+        GroupedGemm(
+            128,
+            512,
+            128,
+            128,
+            128,
+            2,
+            False,
+            mx=True,
+            fused_out=True,
+            token_major=True,
+            sum_f32=True,
+        )
+
+
+def test_mx_split_paired_gather(split_domains, monkeypatch):
+    """Keep two complete pipeline turns when paired weights use less storage."""
+    from flashinfer.experimental.firefly import schedule_die
+    from flashinfer.experimental.firefly.gemm import GroupedGemm
+
+    monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 0)
+    e = 576
+    ops = _check_routed_scales(
+        e, 8 * e + 1, 2048, 4096, False, True, paired=True, gated=False, split=True
+    )
+    up, down = [op for op in ops if isinstance(op, GroupedGemm)]
+    packed = get_compute_capability(torch.device("cuda")) == (10, 7)
+    assert up.die and down.die and up.mx_pair_columns
+    assert up.mx_k64 == down.mx_k64 == packed
+    assert up.kt >= 2 * up.stages
+    assert up.w_bytes == up.cta_bn * up.wslots * (64 if packed else 128)
+
+
 @pytest.mark.parametrize("inter", [2048, 3072, 4096])
 def test_mx_split_wide_down(split_domains, monkeypatch, inter):
     """Replay both quota policies on the same uneven domain map."""
@@ -1599,7 +1905,8 @@ def test_mx_split_token_up(split_domains, monkeypatch):
 
 
 @pytest.mark.parametrize("inter, equal", [(3584, False), (4096, False), (4096, True)])
-def test_mx_split_single_row_down(split_domains, monkeypatch, inter, equal):
+@pytest.mark.parametrize("m", [4096, 6144])
+def test_mx_split_single_row_down(split_domains, monkeypatch, inter, equal, m):
     """Keep both lists aligned for a deep down projection after a token-major grid."""
     from flashinfer.experimental.firefly import locality, schedule_die
     from flashinfer.experimental.firefly.gemm import GroupedGemm
@@ -1609,11 +1916,12 @@ def test_mx_split_single_row_down(split_domains, monkeypatch, inter, equal):
         monkeypatch.setattr(locality, "sm_table", lambda device: table)
     monkeypatch.setattr(schedule_die, "mx_die_min_bytes", lambda *args: 0)
     ops = _check_routed_scales(
-        64, 6144, 2048, inter, False, True, paired=False, split=True
+        64, m, 2048, inter, False, True, paired=False, split=True
     )
     up, down = [op for op in ops if isinstance(op, GroupedGemm)]
     assert up.token_major and up.die
-    assert down.die and down.wm2 and down.row_blocks == 1
+    assert down.wm2 and down.row_blocks == 1
+    assert down.die
     assert down.even_domains == (not equal and down.kt >= 4 * down.stages)
 
 
@@ -1622,9 +1930,9 @@ def test_mx_split_column_replay(split_domains):
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
     ops = _check_routed_scales(
-        256,
-        8192,
-        4608,
+        320,
+        10240,
+        _variable_row_width(4608),
         2304,
         False,
         pdl=True,
@@ -1710,7 +2018,8 @@ def _check_routed_scales(
             assert g["order_experts"]
             assert not g["check_rows"] and g["pad"] == 128
             below = layer._geometry(m - 1)
-            assert below["check_rows"] and below["order_experts"]
+            assert below["order_experts"]
+            assert below["check_rows"] != below["fixed_rows"]
         inspect_rows = check_rows or fixed_order
         if inspect_rows:
             sizes += [1, 15, 16, 17, 127, 128, 129, 160, 161, 192, 193, 224, 225]
@@ -1851,6 +2160,10 @@ def _check_routed_scales(
     plan = layer.plan(m, local=layer._weights(weights)[2])
     ops = {id(compiled): op for op, compiled in moe._COMPILED.values()}
     launches = [ops[id(compiled)] for compiled, _ in plan.launches]
+    if layer.sm107 and not g["long"]:
+        assert all(
+            not op.w_l2_256 for op in launches if isinstance(op, moe.GroupedGemm)
+        )
     if not g["long"] and g["gather_input"]:
         scatter = next(op for op in launches if isinstance(op, moe.Scatter))
         up = next(op for op in launches if isinstance(op, moe.GroupedGemm))

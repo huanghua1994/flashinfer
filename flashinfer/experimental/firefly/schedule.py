@@ -306,6 +306,13 @@ def _mx_pair_span(capacity):
     return stages * 128
 
 
+def mx_fixed_rows(k, capacity):
+    """Keep column sharing when the first projection has at most five
+    pipeline turns. A second row block would give up both weight slots.
+    """
+    return k <= 5 * _mx_pair_span(capacity)
+
+
 def mx_column_pairs(n, experts, sms, *, paired=True):
     """Amortize the loss of parallelism from two weight slots per CTA.
 
@@ -494,30 +501,58 @@ class Schedule(NamedTuple):
 DIRECT_STAGE_BYTES = 22528
 DIRECT_COMPACT_STAGE_BYTES = 21504
 DIRECT_CTA_BYTES = 2048
+# At most eight direct CTAs can hold their 64 TMEM columns at once.
+DIRECT_TMEM_SLOTS = 8
+DIRECT_INLINE_K = 8192
 
 
 def _direct_slots(sms, sm_smem, stages, stage_bytes=DIRECT_STAGE_BYTES):
     return sms * (sm_smem // (stages * stage_bytes + DIRECT_CTA_BYTES))
 
 
-def direct_mx_stages(routes, rows, k, sms, sm_smem):
+def direct_mx_stages(
+    routes, rows, k, sms, sm_smem, cta_smem, *, packed=False, down=False, relu_l2=None
+):
     """Choose the deepest K128 pipeline among the fewest resident waves.
 
-    One stage holds 128 unpacked weight rows, 16 activation rows and two
+    One stage holds 128 weight rows, 16 activation rows and two
     scale atoms. Reserve two KiB for alignment, barriers and scratch.
-    Limit the depth to keep room for a second CTA on the SM.
+    Leave room for two CTAs unless one per SM covers the grid.
+    Return zero when a wave cannot fit or the ReLU2 down projection
+    would stream a large working set without sufficient overlap.
     """
-    stage = (128 + 16) * 128 + 2 * 512
-    depth = min(k // 128, (sm_smem // 2 - 2048) // stage)
+    stage = 128 * (64 if packed else 128) + 16 * 128 + 2 * 512
     blocks = routes * (rows // 128)
+    kt = k // 128
+    depth = (sm_smem // 2 - DIRECT_CTA_BYTES) // stage
+    if packed:
+        full = (cta_smem - DIRECT_CTA_BYTES) // stage
+        if blocks <= sms:
+            # A sparse grid needs more in-flight loads per CTA. Down can
+            # prefetch alongside gate/up, so keep its second slot unless
+            # even the deepest pipeline must turn over more than once.
+            if not down or kt > 2 * full:
+                depth = full
+        elif down and relu_l2 is not None:
+            # ReLU2 has one up CTA per 128 intermediate columns per
+            # route. A deep up pipeline, a long down reduction or a
+            # separate RouteInput can limit overlap. Prefer grouping
+            # when streaming both weights and scales also exceeds L2.
+            up_blocks = routes * kt
+            if routes * rows * k * 17 // 16 > relu_l2 and (
+                up_blocks <= sms or kt >= 2 * full or rows > DIRECT_INLINE_K
+            ):
+                return 0
+    depth = min(kt, depth)
     if depth < 2:
         return 0
     # Keep one wave at full depth for streaming operands. A short
     # operand fitting entirely in the pipeline may trade depth for slots.
     for s in range(depth, 1, -1):
-        if blocks <= sms * (sm_smem // (s * stage + 2048)):
+        slots = min(DIRECT_TMEM_SLOTS, sm_smem // (s * stage + DIRECT_CTA_BYTES))
+        if blocks <= sms * slots:
             return s
-        if depth < k // 128:
+        if depth < kt:
             break
     return 0
 

@@ -2,12 +2,13 @@
 
 With ``mx=True, per_token_scale=False``, the input is linear MXFP8 and both
 projections use MXFP4 weights. FC1 requantizes to MXFP8. Small batches can
-use the direct path when both projections fit one wave. For H <= 8192 the
-gate/up reads FP8 rows, block scales and routing weights directly.
-For wider inputs RouteInput stages them. The grouped path
-gathers small tiles directly. Paired 64-row tiles and long batches can
-gather FP8 by token with block scales staged for TMA. MX uses ordinary
-weights throughout.
+use the direct path when both projections fit one wave. Up to the
+DIRECT_INLINE_K limit the first projection reads FP8 rows, block scales
+and routing weights directly. For wider inputs RouteInput stages them.
+The grouped path gathers small tiles directly. Paired 64-row tiles and
+long batches can gather FP8 by token with block scales staged for TMA.
+Both paths can read a single split copy of the weights. Each grouped
+projection can schedule its work on the weights' home domain.
 
 In NVFP4 mode the input arrives quantized (FlashInfer's per-token NVFP4 activation format: packed E2M1 [M, H / 2], linear E4M3
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
@@ -114,6 +115,7 @@ from .reduce import ReduceRoutes, reduce_shape
 from .router import SelectExperts
 from .scatter import BlockScales, Scatter, ScatterChunks
 from .schedule import (
+    DIRECT_INLINE_K,
     DOWN_MMA_RPE,
     ROUTE_TOKENS,
     Rules,
@@ -139,6 +141,7 @@ from .schedule import (
     mx_trim_down,
     mx_weight_pairs,
     mx_row_candidates,
+    mx_fixed_rows,
     mx_wide_rows,
     select_schedule,
     sf_gather_mode,
@@ -472,6 +475,8 @@ class Plan:
     def __init__(self, m, fused):
         self.m, self.fused_finalize = m, fused
         self.sched, self.mid_unit, self.rows = None, True, 0
+        self.accum = None
+        self.output = _arg("out", BF16)
         self.wts = None  # the routing kernel's copy of the caller's weights
         self.launches = []  # (compiled, argument specs: constants and _V)
         self.descs = {}  # direct path: TMA descriptors per weight tensors
@@ -686,9 +691,16 @@ class CuteMoE:
         # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, ...), on top of SM100's; with two locality
         # domains (always on sm_107a) the die rules of the architecture for weights split on the dies' memory
         self.sm107 = (props.major, props.minor) == (10, 7)
-        _require(not (mx and self.sm107), "Unsupported device for Firefly MX")
+        # BF16 atomic rounding errors grow with the number of additions.
+        # Limit local fan-in to twelve for BF16 sums. Narrow outputs have
+        # less averaging and reach the error budget first.
+        self.sum_f32 = (
+            mx and self.sm107 and use_fused_finalize and min(self.E, topk) > 12
+        )
         self.ld = self.sm107 or locality.supported(self.dev)
-        self.rules = rubin.Rules() if self.sm107 else Rules()
+        # MX uses its own row and column choices. The architecture's
+        # NVFP4 rules can select formats incompatible with MX scales.
+        self.rules = rubin.Rules() if self.sm107 and not mx else Rules()
         # MX reorders column groups after selecting the row plan, so
         # only the counter space depends on domain support at this point.
         self.die_rules = (
@@ -792,9 +804,19 @@ class CuteMoE:
             bm32_rpe=rules.bm32_rpe(self.I),
         )
         if self.mx:
-            if self.gated and m <= 4:
-                gu = direct_mx_stages(m * T, N1, H, self.sms, self.sm_bytes)
-                dn = direct_mx_stages(m * T, H, self.I, self.sms, self.sm_bytes)
+            if (self.gated or self.sm107) and m <= 4:
+                capacity = self.sms, self.sm_bytes, self.cta_smem
+                packed = self._mx_k64(direct=True)
+                gu = direct_mx_stages(m * T, N1, H, *capacity, packed=packed)
+                dn = direct_mx_stages(
+                    m * T,
+                    H,
+                    self.I,
+                    *capacity,
+                    packed=packed,
+                    down=True,
+                    relu_l2=None if self.gated else self.l2_bytes,
+                )
                 if gu and dn:
                     return dict(
                         s=Schedule(
@@ -932,6 +954,11 @@ class CuteMoE:
             mx_wide = True
         if two and not mx_wide and (self.gated or self.fused_finalize):
             wm_dn = False
+        if self.sum_f32 and long:
+            # Weight-major pairs add directly from registers. Staging
+            # FP32 rows in shared memory would halve the pipeline depth.
+            wm_dn = True
+            mx_wide = mx_wide or two
         dpair = (
             long
             and not down_w256
@@ -964,17 +991,6 @@ class CuteMoE:
                 m, T, E, H, self.I, self.sms, self.cta_smem, wm_gu, self.fused_finalize
             )
         )
-        # With seven full tiles per expert, even one extra tile per
-        # expert cannot reduce the density below seven eighths.
-        # Keep expert ordering without launching alternate grids.
-        check_rows = schedule_rows and m * T < 7 * 128 * E
-        pad = 2 * bm if (two and not tbl) or mx_wide else bm
-        rows = cdiv(m * T + E * (pad - 1), pad) * pad
-        if check_rows and wm_gu:
-            # At one block per expert the narrow bound can fall just
-            # short of one pair per expert. Reserve the missing rows.
-            rows = max(rows, 2 * bm * E)
-        mb = token_bucket(m, self.max_tokens)
         # Weight-major pairs split the input rows across CTAs. Allow
         # twice as many gathers when scale rows fill whole vectors
         # and the packed weight stride spans whole promotion units.
@@ -982,6 +998,28 @@ class CuteMoE:
         gather_input = (
             (not self.mx or cdiv(N1, s.gate_up.block_n) <= passes) if long else wm_gu
         )
+        # With seven full tiles per expert, even one extra tile per
+        # expert cannot reduce the density below seven eighths.
+        # Keep expert ordering without launching alternate grids.
+        check_rows = schedule_rows and m * T < 7 * 128 * E
+        order_experts = schedule_rows and wm_gu and gather_input and N1 % 512 == 0
+        fixed_rows = (
+            self.sm107
+            and check_rows
+            and order_experts
+            and self.gated
+            and not self.fused_finalize
+            and mx_fixed_rows(H, self.cta_smem)
+        )
+        if fixed_rows:
+            check_rows = mx_wide = False
+        pad = 2 * bm if (two and not tbl) or mx_wide else bm
+        rows = cdiv(m * T + E * (pad - 1), pad) * pad
+        if check_rows and wm_gu:
+            # At one block per expert the narrow bound can fall just
+            # short of one pair per expert. Reserve the missing rows.
+            rows = max(rows, 2 * bm * E)
+        mb = token_bucket(m, self.max_tokens)
         g.update(
             bm=bm,
             long=long,
@@ -1003,7 +1041,8 @@ class CuteMoE:
             check_rows=check_rows,
             # Group similar tails to limit how far the static CTA pairs
             # drift apart when processing two column groups per tile.
-            order_experts=schedule_rows and wm_gu and gather_input and N1 % 512 == 0,
+            order_experts=order_experts,
+            fixed_rows=fixed_rows,
             mx_wide=mx_wide,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -1046,6 +1085,7 @@ class CuteMoE:
         E, N1, H, fused = self.E, self.N1, self.H, self.fused_finalize
         s, routes = g["s"], g["routes"]
         sz = dict(ids=routes * 4, wts=routes * 4)
+        accum = 4 * m * H if self.sum_f32 else 0
         if s.direct:
             unit = not s.fuse_quantization
             sz.update(
@@ -1054,7 +1094,7 @@ class CuteMoE:
                 gs=0 if self.mx else m * 4,
                 mid=routes * (self.I // self.x_pack if unit else N1),
                 mid_sf=routes * (self.I // (4 * self.sf_vec)) * 512 if unit else 0,
-                routed=0 if fused else (routes + 1) * H * 2,
+                routed=accum if fused else (routes + 1) * H * 2,
             )
             return sz
         rows, tiles, bm, long = g["rows"], g["tiles"], g["bm"], g["long"]
@@ -1089,7 +1129,7 @@ class CuteMoE:
             gs=0 if self.mx else rows * 4,
             q2=rows * k2 // self.x_pack,
             sf2=tiles * (k2 // (4 * self.sf_vec)) * 512,
-            routed=0 if fused else (rows + 1) * H * 2,
+            routed=accum if fused else (rows + 1) * H * 2,
             rtok=rows * 4 if fused else 0,
             rwt=rows * 4 if fused else 0,
             # the down GEMM's pair tiles (count, then each pair's first block; at most tiles of them)
@@ -1173,6 +1213,10 @@ class CuteMoE:
         g = self._geometry(m, local)
         pl = Plan(m, self.fused_finalize)
         pl.sched = g["s"]
+        if self.sum_f32:
+            # The fused down projection never needs the routed BF16 rows.
+            pl.accum = self.ws.view("routed", (m, self.H), torch.float32)
+            pl.output = _ptr(pl.accum, F32)
         # the routing kernel's copy of the caller's weights (0 for skipped routes)
         pl.wts = self.ws.view("wts", (m, self.topk), torch.float32)
         # the caller's weights' type, read by the routing kernel (SelectExperts / RouteInput); expert parallelism:
@@ -1229,7 +1273,7 @@ class CuteMoE:
         # The gate/up CTA can read a whole row while streaming weights.
         # Up to this width each thread loads at most four activation
         # vectors and one scale word, including the wider MX operands.
-        inline = H <= 8192
+        inline = H <= DIRECT_INLINE_K
         if not inline:
             # RouteInput waits before triggering gate/up, which can then
             # prefetch weights using the caller's ids before its own wait.
@@ -1255,7 +1299,7 @@ class CuteMoE:
                     _ptr(gs, F32),
                     _arg("ids", I32),
                     _arg("wts", F32),
-                    _arg("out", BF16),
+                    pl.output,
                     _arg("win", wdt),
                     I32(m),
                 ],
@@ -1279,6 +1323,7 @@ class CuteMoE:
             base=base,
             wsplit=b.local.w1_split,
             mx=self.mx,
+            mx_k64=self._mx_k64(direct=True),
         )
         pl.desc_of["gu"] = (
             gu,
@@ -1302,13 +1347,13 @@ class CuteMoE:
                 _arg("q", U8) if inline else None,
                 _arg("sf", U8, 4) if inline else None,
                 _arg("win", wdt) if inline else None,
-                _arg("out", BF16) if inline and fused else None,
+                pl.output if inline and fused else None,
                 I32(routes),
                 I32(E),
             ],
             stream,
         )
-        kd = N1 // 2
+        kd = self.I
         # (fused: the routes added into the output with their routing weights, rw_ptr)
         dn = DirectGemm(
             H,
@@ -1321,10 +1366,12 @@ class CuteMoE:
             compact_sf=not self.mx and b.g["compact_down"],
             unit_a_gs=unit,
             fused_out=T if fused else 0,
+            sum_f32=self.sum_f32,
             num_experts=E,
             base=base,
             wsplit=b.local.w2_split,
             mx=self.mx,
+            mx_k64=self._mx_k64(direct=True),
         )
         pl.desc_of["dn"] = (
             dn,
@@ -1340,7 +1387,7 @@ class CuteMoE:
                 _arg("w2_gs", F32),
                 _arg("w2_gs", F32),
                 _arg("ids", I32),
-                _arg("out", BF16) if fused else _ptr(routed, BF16),
+                pl.output if fused else _ptr(routed, BF16),
                 _V(lambda c: pl.desc(c, "dn", dummy)),
                 _ptr(dummy, BF16) if unit else _ptr(mid, BF16),
                 _arg("wts", F32) if fused else _ptr(dummy, F32),
@@ -1372,7 +1419,7 @@ class CuteMoE:
             [
                 _ptr(routed, BF16),
                 _arg("wts", F32),
-                _arg("out", BF16),
+                pl.output,
                 _ptr(dummy, I32),
                 _ptr(dummy, I32),
                 I32(m),
@@ -1646,7 +1693,7 @@ class CuteMoE:
                 _ptr(v.counts, I32),
                 _ptr(v.inverse, I32),
                 _ptr(v.eroute, I32, 4),
-                _arg("out", BF16),
+                pl.output,
                 _arg("win", wdt),
                 I32(m),
             ],
@@ -1750,7 +1797,7 @@ class CuteMoE:
                     _arg("wts", F32, 4),
                     _ptr(rtok, I32, 4),
                     _ptr(v.rwt, F32, 4),
-                    _arg("out", BF16),
+                    pl.output,
                 ]
                 + ([_ptr(table, I32, 4)] if long else [])
                 + [I32(m)],
@@ -1855,8 +1902,8 @@ class CuteMoE:
             place_tiles=place,
             max_tiles=g["tiles_cap"] if place else 0,
             tokens=mb if ns else 0,
-            zero_out=H if ns and fused else 0,
-            zero_rows=H if zero_rows else 0,
+            zero_out=(2 * H if self.sum_f32 else H) if ns and fused else 0,
+            zero_rows=(2 * H if self.sum_f32 else H) if zero_rows else 0,
             place_experts=E if place else 0,
             token_major=long and not g["w256"],
             pair_table=g["tbl"],
@@ -1902,7 +1949,9 @@ class CuteMoE:
                 # per-CTA copy. Keep the larger L2 promotion for pairs.
                 gkw["w_l2_256"] = two
             else:
-                gkw["w_l2_256"] = mx_promote_weights(
+                # Short SM107 grids stream faster without copying the
+                # weight descriptor to request a larger promotion size.
+                gkw["w_l2_256"] = (long or not self.sm107) and mx_promote_weights(
                     m, T, self.E_total, E, N1, H, self.sms
                 )
             # On an indexed gate/up with separate reduction, retain
@@ -1929,8 +1978,11 @@ class CuteMoE:
             gkw.update(skw)
             gu = self._mx_stages(N1, H, bm, gu, True, gkw)
             if gkw.get("mx_pair_columns"):
-                # The paired gather already requires a longer K loop.
-                assert 2 * gu.stages * gu.block_k <= H
+                # Keep two full pipeline turns even when packed weights
+                # leave room for more stages in shared memory.
+                turns = H // (2 * gu.block_k)
+                _require(turns >= 2, "paired gather requires two full pipeline turns")
+                gu = gu._replace(stages=min(gu.stages, turns))
             return _GemmSpec(gu, gkw, wname)
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
@@ -2018,21 +2070,33 @@ class CuteMoE:
             if place
             else None,
             count=v.pairs if g["tbl"] else None,
-            inv=(_arg("out", I32, 4) if fused else _ptr(v.inverse, I32, 4))
+            inv=(
+                _ptr(pl.accum, I32, 4)
+                if self.sum_f32
+                else _arg("out", I32, 4)
+                if fused
+                else _ptr(v.inverse, I32, 4)
+            )
             if ns or zero_rows
             else None,
             clr=v.partial if atomic_offsets(m, long) else v.ecount if place else None,
         )
 
     def _mx_stages(self, n, k, bm, tiles, act, kw):
-        """Keep two CTAs for a fully staged K loop or a K128 ReLU projection.
-        Gather adds a third warpgroup and prevents two resident CTAs."""
+        """Keep two CTAs when K fits or overlapping their loads pays for
+        a shallower pipeline. Gather needs a third warpgroup per CTA."""
+        if kw.get("mx_k64"):
+            tiles = tiles._replace(block_k=128)
         bk = tiles.block_k
         if bm <= 64 and not kw.get("x_gather"):
             half = GroupedGemm.fit_stages(
                 n, k, bm, bk, act, capacity=self.sm_bytes // 2 - 1024, **kw
             )
-            overlap = act and not self.gated and bm == 64 and bk == 128
+            # At most a quarter tile of rows leaves little computation
+            # to hide the latency of the packed weight stream.
+            overlap = (bm <= 32 and kw.get("mx_k64")) or (
+                act and not self.gated and bm == 64 and bk == 128
+            )
             if half >= 2 and (overlap or half >= cdiv(k, bk)):
                 return tiles._replace(stages=half)
         stages = self._most_stages(n, k, bm, tiles, act, self.cta_smem, **kw)
@@ -2066,6 +2130,7 @@ class CuteMoE:
                 launch_pdl=pdl if long else self._mx_short_down_pdl(b, c),
                 unit_a_gs=not fused,
                 fused_out=fused,
+                sum_f32=self.sum_f32,
                 clear=E if fused and not long else 0,
                 route_rows=T if eroute else 0,
                 token_major=tm,
@@ -2089,7 +2154,7 @@ class CuteMoE:
             ):
                 kw["evict_weights"] = True
             if not long:
-                kw["w_l2_256"] = mx_promote_weights(
+                kw["w_l2_256"] = not self.sm107 and mx_promote_weights(
                     m, T, self.E_total, E, H, k2, self.sms
                 )
             # Reuse one activation tile across two column pairs. The
@@ -2348,7 +2413,7 @@ class CuteMoE:
             _ptr(v.sf2, self.sf_dtype, 16),
             spec.weights,
             weights,
-            _arg("out", BF16) if fused else _ptr(v.routed, BF16),
+            pl.output if fused else _ptr(v.routed, BF16),
             self._claims(v, "dn", op.die, op.two_cta),
             grid_rows * cdiv(H, columns),
             stream,
@@ -2384,7 +2449,7 @@ class CuteMoE:
             [
                 _ptr(v.routed, BF16, 32 if rvec == 16 else 16),
                 _arg("wts", F32),
-                _arg("out", BF16),
+                pl.output,
                 _ptr(v.inverse, I32),
                 _ptr(v.ecount, I32),
                 I32(m),
@@ -2414,7 +2479,7 @@ class CuteMoE:
             and (
                 not g["long"]
                 or 4 * b.m * self.topk <= 3 * g["bm"] * self.E
-                or (g["check_rows"] and g["order_experts"])
+                or ((g["check_rows"] or g["fixed_rows"]) and g["order_experts"])
             )
         )
 
@@ -2451,24 +2516,36 @@ class CuteMoE:
             )
         return self.rules.long_pdl(self.H)
 
+    def _mx_k64(self, *, direct=False, long=False, die=False):
+        # Short grouped grids without affinity run faster with TMA unpack.
+        return self.mx and self.sm107 and (direct or long or die)
+
     def _mx_split_kw(self, b, which, n, kw):
         """Order whole column groups by domain without changing the row plan."""
-        if not b.local[which] or not self.l2_bytes:
-            return self._split_kw(b, which, False)
-        # Bound the working set by the expected number of local routes.
-        routes = b.m * self.topk * self.E // self.E_total
-        weight_bytes = min(routes, self.E) * n * (self.H if not which else self.I) // 2
-        split = b.local.w1_split if not which else b.local.w2_split
-        budget = schedule_die.mx_die_min_bytes(
-            self.l2_bytes, not which, b.g["long"], not split
-        )
-        die = (
-            not kw.get("skip_empty")
-            and weight_bytes >= budget
+        die = False
+        long = b.g["long"]
+        if (
+            b.local[which]
+            and self.l2_bytes
+            and not kw.get("skip_empty")
             and n % 512 == 0
-            and self._die_table(b, which) is not None
-        )
-        return self._split_kw(b, which, die)
+        ):
+            k = self.I if which else self.H
+            split = b.local.w2_split if which else b.local.w1_split
+            if self.sm107 and split:
+                # A token visits each expert at most once. Estimate the
+                # number of distinct local experts hit by the batch.
+                active = self.E * (1 - (1 - self.topk / self.E_total) ** b.m)
+            else:
+                routes = b.m * self.topk * self.E // self.E_total
+                active = min(routes, self.E)
+            weight_bytes = active * (n * k // 2)
+            budget = schedule_die.mx_die_min_bytes(
+                self.l2_bytes, not which, long, not split, self.sm107
+            )
+            die = weight_bytes >= budget and self._die_table(b, which) is not None
+        skw, name = self._split_kw(b, which, die)
+        return dict(skw, mx_k64=self._mx_k64(long=long, die=die)), name
 
     def _split_kw(self, b, which, die):
         """A grouped GEMM's arguments over the split layout (``which``: 0 the gate/up's w1, 1 the down's w2): by die
@@ -2760,6 +2837,8 @@ class CuteMoE:
             try:
                 for (compiled, _), a in zip(pl.launches, args, strict=False):
                     compiled(*a, stream)
+                if pl.accum is not None:
+                    out.copy_(pl.accum)
             except BaseException:
                 # a launch raised after earlier ones were queued: the counts those leave for later kernels of the
                 # call (e.g. SelectExperts' atomic totals, which the gate/up zeroes) are zeroed after them, so that

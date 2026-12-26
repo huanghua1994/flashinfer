@@ -14,7 +14,7 @@ choose for it. Tracking issue: flashinfer-ai/flashinfer#9994.
 
 ## MXFP8 activations and MXFP4 weights
 
-Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
+Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100, SM103 or SM107. Use
 `QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)`.
 
 | Property | MX contract |
@@ -26,6 +26,30 @@ Select `FireflyMxfp8Mxfp4Config()` explicitly on SM100 or SM103. Use
 | Unsupported | Per-token scales, swizzled input scales, checkpoint views, fused shared experts, in-kernel routing and unfinalized output |
 
 Use `prepare_activations` for CUDA BF16 input.
+
+On SM107a the direct kernels use packed K64 MMAs. Both gated activations
+and ReLU2 can take this path for up to four tokens when each projection
+fits in one estimated wave of CTAs. With at most one CTA per SM, the
+first projection can use the full per-block shared memory budget. The
+second keeps space for concurrent prefetch unless K spans more than two
+full pipelines. With more down CTAs than SMs, ReLU2 checks whether
+reading both weights and scales for each route would exceed L2 in
+total. If so, it prefers grouping when the down reduction spans at
+least two full pipelines, the first projection uses at most one CTA
+per SM, or routing requires a separate input copy.
+
+Grouped kernels use K64 for long batches and for projections scheduled
+on their home domain, and K32 otherwise. Short grouped projections keep the original weight
+descriptor without requesting 256 B L2 promotion. Packed grids with
+at most 32 rows per tile and no indexed gather can trade pipeline depth
+for two resident CTAs per SM. Changing the batch size or weight placement
+can change the low bits of the result, even with a separate reduction.
+
+The fused down projection adds contributions in an unspecified order.
+On SM107a, when both top-k and the local expert count exceed 12, it
+accumulates in FP32 to limit rounding error. This needs four bytes per
+output element in the workspace and a final conversion to BF16. It does
+not materialize the individual route outputs.
 
 Each projection shares a packed weight layout across batch sizes.
 For K > 1408 the values occupy `[E, K/128, N, 64]` bytes, with the same
@@ -47,12 +71,20 @@ reach the scheduling threshold at any batch size, or placement fails.
 
 Each grouped projection decides independently whether to schedule rows
 of weights on their home domain. Ranking the CTAs takes time, so small
-weight sets and short batches can keep the ordinary order. With a
+weight sets and short batches can keep the ordinary order. On SM107a
+with one split copy, each projection estimates the number of distinct
+local experts visited by the batch. It ranks the CTAs when the estimated
+weight traffic reaches one domain's share of L2. With a
 single copy those launches still address the split layout. The single-CTA
 weight-major first projection interleaves the two halves to balance
 the first wave. Direct launches skip ranking and alternate the halves
 when reading a single split copy. With both copies, launches without
 affinity use ordinary weights.
+
+On SM107a a gated weight-major pair with independent reduction can
+keep 128-row tiles and share columns across the whole batch. This
+avoids the wider alternative when the first projection spans at most
+five pipeline turns and both projections can keep the expert ordering.
 
 The token-major first projection divides its static grid equally between
 domains, as do overlapping column pairs that share activation tiles.

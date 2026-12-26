@@ -2867,7 +2867,7 @@ class FireflyMxfp8Mxfp4Config:
 
     Explicitly list this backend in ``BackendOptions.candidates`` and register
     its view under ``"firefly_mxfp8_mxfp4"``. Supports precomputed routes on
-    SM100 and SM103, plain SwiGLU or ReLU2 and a finalized BF16 output.
+    SM100, SM103 and SM107, plain SwiGLU or ReLU2 and a finalized BF16 output.
     E4M3 activations use linear UE8M0 scales (uint8 or raw float8_e4m3fn
     bytes) per 32 values. The intermediate is rounded to BF16, then
     quantized to MXFP8. Prepare weights from BF16 experts, optionally
@@ -2877,7 +2877,7 @@ class FireflyMxfp8Mxfp4Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in (100, 103)
+        return arch in (100, 103, 107)
 
     @staticmethod
     def _quant(quant: Optional[QuantConfig]) -> QuantConfig:

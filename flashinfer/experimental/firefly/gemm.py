@@ -318,13 +318,22 @@ OPERAND_DESC_SW64 = 0x8000402000000000
 SCALE_DESC = 0x400800000000
 
 
-def mx_formats(token_major=False):
+def _target_sm107():
+    from cutlass import base_dsl
+
+    return CuTeDSL._get_dsl().get_arch_enum() == base_dsl.Arch.sm_107a
+
+
+def mx_formats(token_major=False, k64=False):
+    if k64 and not _target_sm107():
+        raise ValueError("Packed MX requires the sm_107a compilation target")
     # E2M1 (5) weights, E4M3 (0) activations and exponent-only scales.
-    return (1 << 23) | (5 << (10 if token_major else 7))
+    # Bit 31 selects packed K64. Keep the descriptor a signed Int32.
+    return (-(1 << 31) if k64 else 0) | (1 << 23) | (5 << (10 if token_major else 7))
 
 
 def tcgen05_mma_mx(acc_t, ad, bd, desc, asc, bsc, accumulate, two_cta=False):
-    """One K32 mixed block-scale MMA, with matching operand and scale order."""
+    """One mixed block-scale MMA, with matching operand and scale order."""
     prims.tcgen05_mma_block_scale(
         prims.Tcgen05MMAKind.MXF8F6F4,
         prims.CTAGroup.CTA_2 if two_cta else prims.CTAGroup.CTA_1,
@@ -341,7 +350,7 @@ def tcgen05_mma_mx(acc_t, ad, bd, desc, asc, bsc, accumulate, two_cta=False):
 
 def mma_idesc(m: int, n: int, formats: int = 0x480) -> int:
     """Combine the M and N fields with the operand and scale formats.
-    The default encodes NVFP4 with K64. MX uses ``mx_formats`` and K32.
+    The default encodes NVFP4 with K64. MX uses ``mx_formats``.
     """
     return formats | (n >> 3) << 17 | (m >> 4) << 24
 
@@ -557,7 +566,7 @@ def bar_sync_cta(barrier_id: int, threads: int = 0):
 # Host TMA descriptors for the direct GEMM (direct.py): UINT8, interleave none, no OOB fill, 256 B L2 promotion;
 # dims and boxes are listed innermost first.
 # --------------------------------------------------------------------------------------------
-def _encode(ptr, dims, strides, box, swizzle128, *, unpack_fp4=False):
+def _encode(ptr, dims, strides, box, swizzle, *, unpack_fp4=False):
     from cuda.bindings import driver as cu
 
     err, tmap = cu.cuTensorMapEncodeTiled(
@@ -572,7 +581,9 @@ def _encode(ptr, dims, strides, box, swizzle128, *, unpack_fp4=False):
         [cu.cuuint32_t(1)] * len(dims),
         cu.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE,
         cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_128B
-        if swizzle128
+        if swizzle == 128
+        else cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B
+        if swizzle == 64
         else cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE,
         cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
         cu.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
@@ -698,6 +709,7 @@ class GroupedGemm:
             (tokens at tb_ptr times top-k) with the padded row count from ScatterChunks.
         skip_empty: Weight-major without PDL or claiming (the down GEMM after a two_cta gate/up): every role skips the
             row blocks at or past their expert's routes (the empty half of a 256-row padding), in the same sequence.
+        sum_f32: Accumulate fused MX contributions in FP32 before the final cast.
         fused_out: The down GEMM's fused finalize (``CuteMoE(use_fused_finalize=True)``): the epilogue adds
             acc * w_gs * a_gs[row] (a_gs: each row's routing weight) into the BF16 output row [tokens, N] of the row's
             token (rowtok_ptr: Int32 [rows]) instead of storing BF16 rows [rows, N]; the output is zeroed before
@@ -734,6 +746,8 @@ class GroupedGemm:
 
     # Defaults live on the class so existing launch configurations keep their keys.
     mx = False
+    mx_k64 = False
+    sum_f32 = False
     sliced_w = False
     flat_w = False
     check_rows = False
@@ -798,6 +812,8 @@ class GroupedGemm:
         worker_regs=32,
         w256=False,
         mx=False,
+        mx_k64=False,
+        sum_f32=False,
         mx_wide=False,
         density_topk=0,
         trim_x=False,
@@ -854,6 +870,8 @@ class GroupedGemm:
                     "Wide MX tiles require a weight-major pair with one accumulator"
                 )
             self.row_blocks = 2
+        if mx_k64 and not (mx and bk == 128):
+            raise ValueError("Packed MX requires a K128 tile")
         if mx:
             if (
                 k128
@@ -870,7 +888,10 @@ class GroupedGemm:
             self.flat_w = self.sliced_w and bk == 128 and n % bn == 0
             self.sf_vec = 32
             self.x_dtype = cutlass.Float8E4M3FN
-            self.w_storage = cutlass.Int8
+            if mx_k64:
+                self.mx_k64 = True
+            else:
+                self.w_storage = cutlass.Int8
         # wsplit = E (sm_107a, with die; locality.localize_weights): the weights and their block scales are a copy in
         # the split layout [2, E, N / 2, ...] (each expert's first N / 2 rows on die 0's memory, the second half on die
         # 1's). Weight tile w (NT per expert of bn rows; the weights' TMA boxes have cta_bn rows) is tile
@@ -911,6 +932,12 @@ class GroupedGemm:
         # and its epilogue the tokens' row scales (a_gs_ptr: the MoE input's [tokens]); the fused down GEMM takes each
         # row's token and routing weight (a_gs_ptr: weights [tokens * topk]) from it (tb_ptr: the published tbase).
         self.route_rows = route_rows
+        if sum_f32:
+            if not (mx and fused_out and not token_major):
+                raise ValueError(
+                    "FP32 accumulation requires a weight-major fused MX down"
+                )
+            self.sum_f32 = True
         # place_tiles (short batches' gate/up): every CTA computes the tile table (experts, limits, tbase, count) from
         # the expert counts (clr_ptr, place_experts of them) into its shared memory (_place_tiles), 1: after its PDL
         # wait (no Scatter: the primary is SelectExperts, which triggers at its start), 2: before it (the primary
@@ -1369,10 +1396,10 @@ class GroupedGemm:
             * 8,
         )
         # Bytes per stage
-        # TMA counts packed weight bytes even when the destination holds
-        # one byte per E2M1 element. Descriptor steps follow the latter.
+        # TMA counts packed weight bytes. K32 expands each E2M1
+        # element to a byte in shared memory while K64 keeps it packed.
         w_tx = self.cta_bn * bk // 2 * self.wslots
-        self.w_bytes = 2 * w_tx if mx else w_tx
+        self.w_bytes = 2 * w_tx if mx and not mx_k64 else w_tx
         self.a_bytes = self.cta_bm * bk * self.x_dtype.width // 8
         sf_atoms = bk // (4 * self.sf_vec)
         self.wsf_bytes = bn // 128 * sf_atoms * 512 * self.wslots
@@ -1389,7 +1416,7 @@ class GroupedGemm:
             # K 256 at 1-CTA; CTA pairs keep 16 KB
             self.scratch_bytes = 0 if mx else 16384 if two_cta else 9216
         elif self.token_major:
-            # the fused token-major down: the tile's BF16 rows, 16 bytes of padding apart
+            # the fused token-major down: the tile's output rows, 16 bytes of padding apart
             self.row_stride = bn * 2 + 16
             self.scratch_bytes = bm * self.row_stride
         elif self.w256 and act:
@@ -1781,6 +1808,7 @@ class GroupedGemm:
             op_a = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO)
             op_b = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO)
             op_sfb = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO)
+        unpack = self.mx and not self.mx_k64
         tma_a, tma_a_t = cute.nvgpu.make_tiled_tma_atom_A(
             op_a,
             mma_a,
@@ -1788,7 +1816,7 @@ class GroupedGemm:
             self.mma_tiler,
             self.tiled_mma,
             cluster_vmnk.shape,
-            internal_type=self.w_storage if self.mx and not self.token_major else None,
+            internal_type=self.w_storage if unpack and not self.token_major else None,
         )
         tma_b, tma_b_t = cute.nvgpu.make_tiled_tma_atom_B(
             op_b,
@@ -1797,7 +1825,7 @@ class GroupedGemm:
             self.mma_tiler,
             self.tiled_mma,
             cluster_vmnk.shape,
-            internal_type=self.w_storage if self.mx and self.token_major else None,
+            internal_type=self.w_storage if unpack and self.token_major else None,
         )
         if cutlass.const_expr(self.x_sf_gather == 3):
             # x_sf_gather 3: the activation scales' rows [rows, K / 16], a bm x bk / 16 box per stage (token-major: the
@@ -2109,6 +2137,11 @@ class GroupedGemm:
         rank = (
             bidx % 2 if TWO else 0
         )  # CTA rank in the pair (cluster [2, 1, 1]: blocks 2 c, 2 c + 1)
+        if cutlass.const_expr(TWO and self.mx and _target_sm107()):
+            # Both CTAs must have started before the collective TMEM
+            # allocation. Rendezvous before the warp roles diverge.
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
         if warp < self.D:
             cute.arch.setmaxregister_increase(self.regs_epi)
             if warp == 0:
@@ -4068,7 +4101,7 @@ class GroupedGemm:
         TWO = self.two_cta
         formats = 0x480 | (0x8 if self.k128 else 0)
         if cutlass.const_expr(self.mx):
-            formats = mx_formats(self.token_major)
+            formats = mx_formats(self.token_major, self.mx_k64)
         idesc = mma_idesc(*(self.mma_shape if TWO else self.mma_mn), formats)
         sW = st.sW.data_ptr().toint()
         sX = st.sX.data_ptr().toint()
@@ -4082,7 +4115,8 @@ class GroupedGemm:
         wsf0 = Int64((sWSF >> 4) & 0xFFFF) | SCALE_DESC
         xsf0 = Int64((sXSF >> 4) & 0xFFFF) | SCALE_DESC
         odesc = OPERAND_DESC_SW64 if self.bk == 128 and not self.mx else OPERAND_DESC
-        w0 = Int64((sW >> 4) & 0xFFFF) | odesc
+        wdesc = OPERAND_DESC_SW64 if self.mx_k64 else odesc
+        w0 = Int64((sW >> 4) & 0xFFFF) | wdesc
         x0 = Int64((sX >> 4) & 0xFFFF) | odesc
         last_step = self.stages - 1
         tile_idx = Int32(0)
@@ -4197,10 +4231,13 @@ class GroupedGemm:
                                 )
                     with cute.arch.elect_one():
                         if cutlass.const_expr(self.mx):
-                            # One scale word covers four successive K32 MMAs.
+                            # Both formats advance W by 32 bytes. Packed K64
+                            # advances X and both scale streams twice as far.
+                            step = 2 if self.mx_k64 else 1
                             for kc in cutlass.range_constexpr(KC):
-                                for j in cutlass.range_constexpr(4):
-                                    wd = w_desc + kc * self.cta_bn * 8 + j * 2
+                                for it in cutlass.range_constexpr(4 // step):
+                                    j = it * step
+                                    wd = w_desc + kc * self.cta_bn * 8 + it * 2
                                     xd = x_desc + kc * self.cta_bm * 8 + j * 2
                                     ws = wsf_col + 4 * RB * kc
                                     xs = xsf_col + 4 * kc
@@ -4380,10 +4417,12 @@ class GroupedGemm:
                     tcgen05_cp_32x128b_x4(
                         xsf_col, xsf0 + i * (self.asf_bytes >> 4), True
                     )
-                    for j in cutlass.range_constexpr(4):
+                    step = 2 if self.mx_k64 else 1
+                    for it in cutlass.range_constexpr(4 // step):
+                        j = it * step
                         tcgen05_mma_mx(
                             dst,
-                            w0 + (2 * i + h) * (self.w_bytes >> 5) + j * 2,
+                            w0 + (2 * i + h) * (self.w_bytes >> 5) + it * 2,
                             x0 + i * (self.a_bytes >> 4) + j * 2,
                             idesc | (j << 29) | (j << 4),
                             wsf_col,
@@ -5334,7 +5373,8 @@ class GroupedGemm:
             bar_sync(0, self.epi_threads)
             if (warp == 0) & (lane < bm // 4):
                 st_shared_v4(fa + lane * 16, [wv[i] * gv[0] for i in range(4)], Float32)
-                rb = [Int64(out_base) + Int64(tv[i]) * (self.n * 2) for i in range(4)]
+                stride = self.n * (4 if self.sum_f32 else 2)
+                rb = [Int64(out_base) + Int64(tv[i]) * stride for i in range(4)]
                 for h in cutlass.range_constexpr(2):
                     st_shared_v4(
                         fa + 4 * bm + lane * 32 + 16 * h,
@@ -5422,14 +5462,19 @@ class GroupedGemm:
                 f[0] = Float32(cutlass.select_(odd == 1, recv, v0))
                 f[1] = Float32(cutlass.select_(odd == 1, v1, recv))
                 rb = cute.arch.load(smem_ptr(Int64, ta + 8 * t0 + 8 * odd, 8), Int64)
+                dtype = Float32 if self.sum_f32 else BFloat16
+                width = 2 if self.sum_f32 else 1
                 p = cute.make_ptr(
-                    BFloat16, rb + colb, cute.AddressSpace.gmem, assumed_align=4
+                    dtype,
+                    rb + colb * width,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4 * width,
                 )
                 if cutlass.const_expr(check):
                     if t0 + odd < lim:
-                        cute.arch.atomic_add(p, f.load().to(BFloat16).ir_value())
+                        cute.arch.atomic_add(p, f.load().to(dtype).ir_value())
                 else:
-                    cute.arch.atomic_add(p, f.load().to(BFloat16).ir_value())
+                    cute.arch.atomic_add(p, f.load().to(dtype).ir_value())
 
     @cute.jit
     def _epilogue_mx_act(

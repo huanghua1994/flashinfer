@@ -573,13 +573,16 @@ def _mx_split(e, n, k, device, up, copy):
     """Allocate both values and scales on the same domains, or neither."""
     from . import locality, schedule_die
 
-    l2 = getattr(torch.cuda.get_device_properties(device), "L2_cache_size", 0)
+    props = torch.cuda.get_device_properties(device)
+    l2 = getattr(props, "L2_cache_size", 0)
+    sm107 = (props.major, props.minor) == (10, 7)
     if not l2 or n % 512:
         return None
     # Skip placement if even visiting every expert cannot reach the threshold.
     size = e * (n // 2) * k
     minimum = min(
-        schedule_die.mx_die_min_bytes(l2, up, long, copy) for long in (False, True)
+        schedule_die.mx_die_min_bytes(l2, up, long, copy, sm107)
+        for long in (False, True)
     )
     if size < minimum:
         return None

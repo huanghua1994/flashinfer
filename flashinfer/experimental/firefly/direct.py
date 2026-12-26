@@ -1,6 +1,6 @@
 """Direct GEMM (M <= 4) for block-scaled routed MoE.
 
-MX uses a K128 stage, four K32 mixed MMAs and one scale per 32 values.
+MX uses K128 stages with one scale per 32 values and either K32 or K64 MMAs.
 The activation stays in E4M3 between the projections. The NVFP4 pipeline
 below uses packed E2M1 operands and a scale per 16 values.
 
@@ -29,11 +29,12 @@ from cutlass._mlir import ir
 from cutlass.cute.nvgpu import tcgen05, warp as nvwarp
 from cutlass.experimental import primitives as prims
 
-from .activation import as_activation
+from .activation import as_activation, is_gated
 from .weights import mx_slice_k
 from .gemm import (
     LOG2E,
     OPERAND_DESC,
+    OPERAND_DESC_SW64,
     SCALE_DESC,
     _encode,
     cvt_e2m1x2,
@@ -58,6 +59,7 @@ from .gemm import (
     use_pdl,
 )
 from .router import load_route_weight
+from .schedule import DIRECT_INLINE_K
 from .scatter import ld_u32, ld_v4, zero_row
 
 
@@ -109,34 +111,28 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
 
     def operand(x, rows_per_box, weight=False):
         cols = x.shape[-1]
+        # K32 addresses E2M1 elements and expands them on load.
+        # Packed K64 addresses bytes, as do the NVFP4 operands.
+        unpack = weight and gemm.mx and not gemm.mx_k64
+        width = bk // 2 if not gemm.mx or (weight and gemm.mx_k64) else bk
         if weight and gemm.sliced_w:
             # A split half is an independent group of K slices.
             rows = gemm.slice_rows
             return _encode(
                 x.data_ptr(),
-                [128, rows, k // 128, gemm.E * (2 if gemm.wsplit else 1)],
+                [width, rows, k // 128, gemm.E * (2 if gemm.wsplit else 1)],
                 [64, 64 * rows, rows * k // 2],
-                [128, rows_per_box, 1, 1],
-                True,
-                unpack_fp4=True,
-            )
-        if gemm.mx:
-            # Packed weights use logical element coordinates and a packed
-            # byte stride. The TMA places each group of 16 in 16 bytes.
-            return _encode(
-                x.data_ptr(),
-                [k, x.numel() // cols],
-                [cols],
-                [bk, rows_per_box],
-                True,
-                unpack_fp4=weight,
+                [width, rows_per_box, 1, 1],
+                width,
+                unpack_fp4=unpack,
             )
         return _encode(
             x.data_ptr(),
-            [cols, x.numel() // cols],
+            [k if unpack else cols, x.numel() // cols],
             [cols],
-            [bk // 2, rows_per_box],
-            True,
+            [width, rows_per_box],
+            width,
+            unpack_fp4=unpack,
         )
 
     def scales(x, compact=False):
@@ -146,7 +142,7 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
             [256, 2, k // atom_k, tiles, 1],
             [256, 512, row_bytes, tiles * row_bytes],
             [128, 1, bk // atom_k, 1, 1] if compact else [256, 2, bk // atom_k, 1, 1],
-            False,
+            0,
         )
 
     descs = [
@@ -167,16 +163,21 @@ class DirectGemm:
         k: Reduction size.
         bk: K per stage (256).
         stages: Stages in flight.
-        act: SwiGLU of the gate/up rows interleaved per 8 (output N / 2 columns), else BF16 [routes, N].
+        act: Apply the activation to the first projection. Gated rows are
+            interleaved per 8 and produce N / 2 columns. ReLU2 produces N.
         routes_per_row: Routes sharing an input row (topk for gate/up, 1 for down).
         trigger_late: trigger PDL dependents after waiting for the previous kernel to finish.
         compact_sf: pack the activation block scales in the two-stage down GEMM.
         input_weights_dtype: if set, gate/up reads the caller's input directly
             and converts route weights of this type to FP32 for down or reduction.
+        sum_f32: Accumulate fused MX contributions in FP32 before the final cast.
         zero_output: gate/up also clears each output row for fused down.
     """
 
     mx = False
+    mx_k64 = False
+    sum_f32 = False
+    relu2 = False
     sliced_w = False
 
     def __init__(
@@ -201,11 +202,16 @@ class DirectGemm:
         input_weights_dtype=None,
         zero_output=False,
         mx=False,
+        mx_k64=False,
+        sum_f32=False,
     ):
+        if mx_k64 and not mx:
+            raise ValueError("Packed MX requires block-scaled operands")
         if mx:
             if x_quant or not unit_a_gs or act != unit_out or compact_sf:
                 raise ValueError("MX direct requires block-scaled operands")
             self.mx = True
+            self.mx_k64 = mx_k64
             self.sliced_w = mx_slice_k(k)
             self.slice_rows = n // 2 if wsplit else n
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
@@ -219,9 +225,11 @@ class DirectGemm:
         # row for it (ReduceRoutes then adds 0 times its zeroed weight) or, with fused_out, adds nothing
         self.E = num_experts
         self.base = base  # expert parallelism: local expert = id - base
-        self.activation = as_activation(
-            activation
-        )  # gate/up (act): activation.py; None: the plain SwiGLU
+        self.activation = as_activation(activation)
+        if act and not is_gated(self.activation):
+            if not mx_k64:
+                raise ValueError("Direct ReLU2 requires packed MX")
+            self.relu2 = True
         # unit_out (gate/up; M <= 4 of shapes outside 512 <= I <= 768): the SwiGLU output quantized to NVFP4 with block scales only (a unit second-level
         # scale: the grouped paths' intermediate, gemm.fp4_unit_word), FP4 [routes, N / 4] at out_ptr and the block
         # scales in the direct A layout [routes, N / 128, 512] (one 1-row tile per route) at x_ptr, for a down GEMM
@@ -237,6 +245,10 @@ class DirectGemm:
         # CAS loop). Outputs: BF16 atomics in a varying order, not deterministic.
         assert not fused_out or not act
         self.fused_out = fused_out
+        if sum_f32:
+            if not (mx and fused_out):
+                raise ValueError("FP32 accumulation requires a fused MX down")
+            self.sum_f32 = True
         # Gate/up triggers down after its wait so down can prefetch weights
         # from the caller's ids before its own wait.
         self.trigger_late = trigger_late
@@ -257,7 +269,7 @@ class DirectGemm:
         # row layout: thread t holds columns 4t..4t+3 and 512+4t..512+4t+3
         self.x_half = 512
         w_tx = 128 * bk // 2
-        self.w_bytes = 2 * w_tx if mx else w_tx
+        self.w_bytes = 2 * w_tx if mx and not mx_k64 else w_tx
         self.a_bytes = 16 * bk if mx else 16 * bk // 2
         self.sf_bytes = bk // (128 if mx else 64) * 512
         # compact_sf (two-stage down): only accumulator column 0 is used, i.e. the first four bytes of each 512-byte
@@ -277,7 +289,7 @@ class DirectGemm:
         self.inline_sf_step = 16 if mx else 64
         self.zero_output = zero_output
         if self.inline_input:
-            assert act and not x_quant and trigger_late and k <= 8192
+            assert act and not x_quant and trigger_late and k <= DIRECT_INLINE_K
         assert not zero_output or self.inline_input
         self.stage_bytes = (
             w_tx + self.sf_bytes + (0 if x_quant or self.inline_input else a_transfer)
@@ -337,7 +349,7 @@ class DirectGemm:
         w_gs = cute.make_tensor(w_gs_ptr, cute.make_layout(num_experts))
         ids = cute.make_tensor(ids_ptr, cute.make_layout(routes))
         descs = cute.make_tensor(desc_ptr, cute.make_layout(64))
-        out_cols = self.n // 2 if self.act else self.n
+        out_cols = self.n // 2 if self.act and not self.relu2 else self.n
         out = cute.make_tensor(
             out_ptr, cute.make_layout((routes, out_cols), stride=(out_cols, 1))
         )
@@ -378,7 +390,7 @@ class DirectGemm:
                     desc,
                     [0, w_row % self.slice_rows, kk // 128, w_row // self.slice_rows]
                     if cutlass.const_expr(self.sliced_w)
-                    else [kk // pack, w_row],
+                    else [kk // (2 if self.mx_k64 else pack), w_row],
                     bar,
                 )
                 prims.cp_async_bulk_tensor_shared_cta_global(
@@ -526,7 +538,9 @@ class DirectGemm:
         sASF = st.sASF.data_ptr().toint()
         wsf_col = tmem_base + 16
         asf_col = tmem_base + 32
-        idesc = mma_idesc(128, 16, mx_formats() if self.mx else 0x480)
+        formats = mx_formats(k64=self.mx_k64) if self.mx else 0x480
+        idesc = mma_idesc(128, 16, formats)
+        wdesc = OPERAND_DESC_SW64 if self.mx_k64 else OPERAND_DESC
         KC = BK // (128 if self.mx else 64)
         if warp == 0:
             for ki in cutlass.range(KT, unroll=1):
@@ -547,9 +561,7 @@ class DirectGemm:
                 offs = [
                     (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
                 ]  # 512 B per 64 K: (off >> 4) | (off >> 7 & 7) << 49
-                w_desc = (
-                    Int64(((sW + slot * self.w_bytes) >> 4) & 0x3FFF) | OPERAND_DESC
-                )
+                w_desc = Int64(((sW + slot * self.w_bytes) >> 4) & 0x3FFF) | wdesc
                 a_desc = Int64(((sA + a_offset) >> 4) & 0x3FFF) | OPERAND_DESC
                 with cute.arch.elect_one():
                     for kc in cutlass.range_constexpr(KC):
@@ -563,10 +575,12 @@ class DirectGemm:
                         )
                         tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + off)
                     if cutlass.const_expr(self.mx):
-                        for j in cutlass.range_constexpr(4):
+                        step = 2 if self.mx_k64 else 1
+                        for it in cutlass.range_constexpr(4 // step):
+                            j = it * step
                             tcgen05_mma_mx(
                                 tmem_base,
-                                w_desc + 2 * j,
+                                w_desc + 2 * it,
                                 a_desc + 2 * j,
                                 idesc | (j << 29) | (j << 4),
                                 wsf_col,
@@ -600,34 +614,40 @@ class DirectGemm:
             v = v * (a_scale * w_gs[expert])
         out_base = out.iterator.toint()
         if cutlass.const_expr(self.act):
-            # 128 values in TMEM-lane order through shared memory (rows interleaved per 8: row t is output
-            # 8 (t / 16) + t % 8, its up row if t / 8 is odd): thread j < 64 gets gate j, up j as one ld.shared.v2
-            cute.arch.store(
-                smem_ptr(
-                    Float32,
-                    sW + 4 * (2 * (8 * (tidx // 16) + tidx % 8) + (tidx // 8) % 2),
-                    4,
-                ),
-                v,
-            )
-            cute.arch.barrier()
-            gu = ld_shared_v2_f32(sW + 8 * (tidx % 64))
-            if cutlass.const_expr(self.activation.plain):
-                o = (
-                    div_full(
-                        gu[0],
-                        ex2_approx((Float32(0.0) - gu[0]) * Float32(LOG2E))
-                        + Float32(1.0),
-                    )
-                    * gu[1]
-                )
+            if cutlass.const_expr(self.relu2):
+                r = cute.arch.fmax(v, Float32(0.0))
+                o = r * r
             else:
-                o = self.activation.apply(gu[0], gu[1])
+                # 128 values in TMEM-lane order through shared memory (rows interleaved per 8: row t is output
+                # 8 (t / 16) + t % 8, its up row if t / 8 is odd): thread j < 64 gets gate j, up j as one ld.shared.v2
+                cute.arch.store(
+                    smem_ptr(
+                        Float32,
+                        sW + 4 * (2 * (8 * (tidx // 16) + tidx % 8) + (tidx // 8) % 2),
+                        4,
+                    ),
+                    v,
+                )
+                cute.arch.barrier()
+                gu = ld_shared_v2_f32(sW + 8 * (tidx % 64))
+                if cutlass.const_expr(self.activation.plain):
+                    o = (
+                        div_full(
+                            gu[0],
+                            ex2_approx((Float32(0.0) - gu[0]) * Float32(LOG2E))
+                            + Float32(1.0),
+                        )
+                        * gu[1]
+                    )
+                else:
+                    o = self.activation.apply(gu[0], gu[1])
             half = self.n // 2
             if cutlass.const_expr(self.mx):
-                # Each of the first two warps owns a complete output block.
-                # Adjacent CTAs share an atom and write disjoint scale bytes.
-                if warp < 2:
+                # Each warp writes one scale byte. A ReLU2 tile owns a
+                # whole scale atom and a gated tile owns half of one.
+                width = self.n if self.relu2 else half
+                cols = 128 if self.relu2 else 64
+                if warp < cols // 32:
                     y = o.to(cutlass.BFloat16).to(Float32)
                     peak = cute.arch.warp_redux_sync(cute.math.absf(y), "fmax")
                     code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
@@ -637,15 +657,24 @@ class DirectGemm:
                     word = pair | (cute.arch.shuffle_sync_bfly(pair, offset=2) << 16)
                     if lane % 4 == 0:
                         st_global(
-                            out_base + Int64(route) * half + nb * 64 + warp * 32 + lane,
+                            out_base
+                            + Int64(route) * width
+                            + nb * cols
+                            + warp * 32
+                            + lane,
                             word,
                             Uint32,
                             4,
                         )
                     if lane == 0:
-                        off = (Int64(route) * (half // 128) + nb // 2) * 512
+                        off = (
+                            Int64(route) * (width // 128) + nb // (128 // cols)
+                        ) * 512
                         st_global(
-                            x.iterator.toint() + off + nb % 2 * 2 + warp,
+                            x.iterator.toint()
+                            + off
+                            + (nb % (128 // cols)) * (cols // 32)
+                            + warp,
                             code,
                             cutlass.Uint8,
                             1,
@@ -694,17 +723,23 @@ class DirectGemm:
             f[1] = cute.arch.shuffle_sync_bfly(
                 vw, offset=1
             )  # the odd neighbour's column
+            width = 4 if self.sum_f32 else 2
             p = cute.make_ptr(
-                cutlass.BFloat16,
-                out_base + (Int64(route // self.fused_out) * self.n + n_out) * 2,
+                cutlass.Float32 if self.sum_f32 else cutlass.BFloat16,
+                out_base + (Int64(route // self.fused_out) * self.n + n_out) * width,
                 cute.AddressSpace.gmem,
-                assumed_align=4,
+                assumed_align=2 * width,
             )
             add = (lane & 1) == 0
             e = ids[route] - self.base
             add = add & (e >= 0) & (e < self.E)
             if add:
-                cute.arch.atomic_add(p, f.load().to(cutlass.BFloat16).ir_value())
+                value = (
+                    f.load().ir_value()
+                    if self.sum_f32
+                    else f.load().to(cutlass.BFloat16).ir_value()
+                )
+                cute.arch.atomic_add(p, value)
         else:
             n_out = nb * 128 + warp * 32 + lane
             e = ids[route] - self.base

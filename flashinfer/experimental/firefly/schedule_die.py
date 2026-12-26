@@ -57,8 +57,12 @@ DIE_W256_H = 5120
 DIE_W256_FILL = 0.85
 
 
-def mx_die_min_bytes(l2_bytes, up, long, copy):
+def mx_die_min_bytes(l2_bytes, up, long, copy, sm107=False):
     """Weight traffic needed to amortize ranking the MX grid, in bytes."""
+    if sm107 and not copy:
+        # A single split copy already pays the addressing cost. Rank
+        # once the working set reaches one domain's share of L2.
+        return l2_bytes // 2
     if long:
         return 4 * l2_bytes
     # On short batches gate/up has more setup to hide. With a second
