@@ -744,6 +744,13 @@ class GroupedGemm:
 
     MAXNREG = 128
 
+    def _bar_sync(self, barrier_id, threads):
+        # Only the participating warp roles reach these barriers.
+        if self.mx and _target_sm107():
+            bar_sync_cta(barrier_id, threads)
+        else:
+            bar_sync(barrier_id, threads)
+
     # Defaults live on the class so existing launch configurations keep their keys.
     mx = False
     mx_k64 = False
@@ -2218,7 +2225,11 @@ class GroupedGemm:
                         cute.arch.mbarrier_init(st.tile_full.data_ptr() + s, 1)
                         cute.arch.mbarrier_init(
                             st.tile_empty.data_ptr() + s,
-                            (4 if self.x_sf_gather else 2)
+                            # Every lane except the load warp and idle warps
+                            # releases the slot after its own read.
+                            32 * (self.D + self.G + len(self.role_warp) - 1)
+                            if self.mx and _target_sm107()
+                            else (4 if self.x_sf_gather else 2)
                             + (1 if self.x_gather and self.x_sf_gather == 2 else 0),
                         )
                 cute.arch.mbarrier_init_fence()
@@ -3494,12 +3505,15 @@ class GroupedGemm:
             if claiming:
                 cute.arch.mbarrier_wait(full, phase)
                 nxt = ring[slot]
-                if cutlass.const_expr(threads == 32):
-                    cute.arch.sync_warp()
-                else:
-                    bar_sync(bar_id, threads)
-                if tidx % threads == 0:
+                if cutlass.const_expr(self.mx and _target_sm107()):
                     cute.arch.mbarrier_arrive(empty)
+                else:
+                    if cutlass.const_expr(threads == 32):
+                        cute.arch.sync_warp()
+                    else:
+                        self._bar_sync(bar_id, threads)
+                    if tidx % threads == 0:
+                        cute.arch.mbarrier_arrive(empty)
         return nxt
 
     @cute.jit
@@ -4590,7 +4604,7 @@ class GroupedGemm:
                     cute.arch.cp_async_bulk_wait_group(
                         0, read=True
                     )  # the previous tile's row has left the staging
-                bar_sync(0, self.epi_threads)
+                self._bar_sync(0, self.epi_threads)
                 # wide: the accumulators are freed after the second half's load
                 if cutlass.const_expr(hw == self.halves - 1):
                     self._release_acc(acc_free, buf, tidx)
@@ -4607,7 +4621,7 @@ class GroupedGemm:
                     ]
                     st_shared_v4(rbase + 16 * c, words)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                bar_sync(0, self.epi_threads)
+                self._bar_sync(0, self.epi_threads)
                 if tidx < 128:
                     if row < row_end:
                         dst = cute.make_ptr(
@@ -4691,10 +4705,10 @@ class GroupedGemm:
                 mb = 2 * mb + rank
             row = mb * 128 + r
             limit = limits[mb]
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             cute.arch.mbarrier_wait(acc_ready, tile_idx % 2)
             acc = tmem_load(tmem_base + group * 128, (64, 2), (1, 64), 64, r)
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, None, tidx)
             first = (2 * nb + group) * blocks
             if (row < limit) & (first * 32 < width):
@@ -4806,10 +4820,10 @@ class GroupedGemm:
             nb = tile % NT
             expert = experts[mb]
             row_end = limits[mb]
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             cute.arch.mbarrier_wait(acc_ready, tile_idx % 2)
             acc = tmem_load(taddr, (32, self.bn // 64), (1, 64), 32, tidx % 128)
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, None, tidx)
             if cutlass.const_expr(self.unit_a_gs):  # per-tensor input: no row scale
                 gs = w_gs[expert]
@@ -4821,7 +4835,7 @@ class GroupedGemm:
                 # thread chunks cg = 2 p + c hold columns 64 cg + 32 g + {0..31}: blocks 4 c + 2 g + h of the pass
                 for p in cutlass.range_constexpr(self.bn // 128):
                     if cutlass.const_expr(p > 0):
-                        bar_sync(
+                        self._bar_sync(
                             0, self.epi_threads
                         )  # the previous pass's stores have read the scratch
                     for c in cutlass.range_constexpr(2):
@@ -4876,7 +4890,7 @@ class GroupedGemm:
                                 ),
                                 Uint8(sfwt & 0xFF),
                             )
-                    bar_sync(0, self.epi_threads)
+                    self._bar_sync(0, self.epi_threads)
                     # the pass's two 128x4 scale blocks (bn / 64 per tile) and its 64 FP4 bytes per row; n_tail: none
                     # for a pass past n (the last N tile's second half: computed from the TMA's zeros, not stored)
                     pv = cutlass.Boolean(True)
@@ -4980,7 +4994,7 @@ class GroupedGemm:
                             ),
                             Uint8(sfw & 0xFF),
                         )
-                bar_sync(0, self.epi_threads)
+                self._bar_sync(0, self.epi_threads)
                 if tidx < 64:
                     v = ld_shared_v4(scratch + SFO + tidx * 16)
                     st_global_v4(
@@ -5102,7 +5116,7 @@ class GroupedGemm:
                     a_gs_base
                     + (Int64(mb * bm) + 4 * cutlass.min(lane, bm // 4 - 1)) * 4
                 )
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
@@ -5122,7 +5136,7 @@ class GroupedGemm:
                         local,
                     )
                 )
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
             ag = []
             if cutlass.const_expr(not self.unit_a_gs):
@@ -5146,11 +5160,16 @@ class GroupedGemm:
                 ):  # an odd N tile count's last half: nothing stored
                     limh = cutlass.select_(nb + h < NT, lim, Int32(0))
                 if cutlass.const_expr(self.mx and bm == 128):
-                    # Skip empty groups and predicate only the last partial
-                    # group. Full groups write 16 rows unconditionally.
+                    # Skip empty row groups. Predicating every wide pair store
+                    # avoids keeping two copies of the conversion path live.
                     for row_group in cutlass.range_constexpr(bm // 16):
                         first = row_group * 16
-                        if first + 16 <= limh:
+                        if cutlass.const_expr(self.mx_k64 and self.row_blocks == 2):
+                            if first < limh:
+                                self._store_weight_rows(
+                                    base, acc, ag, wg, first, 16, limh
+                                )
+                        elif first + 16 <= limh:
                             self._store_weight_rows(base, acc, ag, wg, first, 16, None)
                         elif first < limh:
                             self._store_weight_rows(base, acc, ag, wg, first, 16, limh)
@@ -5205,7 +5224,7 @@ class GroupedGemm:
             nb = 2 * (tile % TNT) + rank
             row_end = limits[eb]
             wg = w_gs[experts[eb]]
-            bar_sync(0, ET)
+            self._bar_sync(0, ET)
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
@@ -5216,7 +5235,7 @@ class GroupedGemm:
                 self.ld_rep,
                 tidx % 128,
             )
-            bar_sync(0, ET)
+            self._bar_sync(0, ET)
             self._release_acc(acc_free, buf, tidx)
             base = out_base + (Int64(mb * bm) * self.n + nb * 128 + wq * 32 + lane) * 2
             lim = row_end - mb * bm
@@ -5370,7 +5389,7 @@ class GroupedGemm:
                 mb = tile // self.tnt
                 nb = self.wslots * (tile % self.tnt)
             row_end = limits[mb]
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             if (warp == 0) & (lane < bm // 4):
                 st_shared_v4(fa + lane * 16, [wv[i] * gv[0] for i in range(4)], Float32)
                 stride = self.n * (4 if self.sum_f32 else 2)
@@ -5398,7 +5417,7 @@ class GroupedGemm:
                         tidx_local,
                     )
                 )
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
             nxt = self._next_tile(
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads, claiming=claiming
@@ -5530,7 +5549,7 @@ class GroupedGemm:
                 nb = 2 * nb + rank
             lim = limits[mb] - mb * bm
             buf = tile_idx % self.acc_stages
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // self.acc_stages) % 2)
             col = tmem_base + buf * self.acc_cols + part * cols
             if cutlass.const_expr(self.lead_k):
@@ -5541,7 +5560,7 @@ class GroupedGemm:
                 for j in range(2)
             ]
             cute.arch.fence_view_async_tmem_load()
-            bar_sync(0, self.epi_threads)
+            self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, buf, tidx)
             for r in cutlass.range_constexpr(cols // 8):
                 if row_start + 8 * r < lim:
@@ -5601,7 +5620,7 @@ class GroupedGemm:
                             else:
                                 bar_sync_cta(3, 128)
                         else:
-                            bar_sync(0, self.epi_threads)
+                            self._bar_sync(0, self.epi_threads)
                         peer = scratch + 4 * ((warp ^ 1) * 8 + c * 2 + odd)
                         peak = cute.arch.fmax(
                             peak, cute.arch.load(smem_ptr(Float32, peer, 4), Float32)
@@ -5766,7 +5785,7 @@ class GroupedGemm:
                     + (Int64(mbr * bm) + 4 * cutlass.min(lane, bm // 4 - 1)) * 4
                 )
             wg = w_gs[expert]
-            bar_sync(0, ET)
+            self._bar_sync(0, ET)
             A = self.acc_stages
             buf = tile_idx % A if A > 1 else 0
             cute.arch.mbarrier_wait(acc_ready + buf, (tile_idx // A) % 2)
@@ -5782,7 +5801,7 @@ class GroupedGemm:
                 for h in range(self.wslots)
             ]
             cute.arch.fence_view_async_tmem_load()
-            bar_sync(0, ET)
+            self._bar_sync(0, ET)
             self._release_acc(acc_free, buf, etid)
             if cutlass.const_expr(not self.unit_a_gs):
                 if lane < bm // 4:
@@ -5794,7 +5813,7 @@ class GroupedGemm:
                     nb + hw
                 )  # (bound here: the dynamic branches below see this half's value)
                 if cutlass.const_expr(hw > 0):
-                    bar_sync(
+                    self._bar_sync(
                         0, ET
                     )  # the previous half has read the scale staging block
                 lim = row_end - mb * bm
@@ -5848,7 +5867,7 @@ class GroupedGemm:
                                             ),
                                             y[j],
                                         )
-                        bar_sync(4, ET)
+                        self._bar_sync(4, ET)
                         if 32 * q < lim:
                             v = []
                             for k in cutlass.range_constexpr(4):
@@ -5890,7 +5909,7 @@ class GroupedGemm:
                                 ),
                                 Uint8(sfw & 0xFF),
                             )
-                        bar_sync(4, ET)
+                        self._bar_sync(4, ET)
                 for r in cutlass.range_constexpr(0 if self.w256 else R):
                     if 8 * r < lim:
                         if cutlass.const_expr(not self.unit_a_gs):
@@ -6050,7 +6069,7 @@ class GroupedGemm:
                 if cutlass.const_expr(
                     not self.gated
                 ):  # non-gated: the tile's two 128x4 blocks 2 nbh, 2 nbh + 1
-                    bar_sync(0, ET)
+                    self._bar_sync(0, ET)
                     if (tidx < min(bm, 32) * 4) & (nbh < NT):
                         for sb in cutlass.range_constexpr(2):
                             word = cute.arch.load(
@@ -6066,7 +6085,7 @@ class GroupedGemm:
                                 4,
                             )
                 elif cutlass.const_expr(self.w256 and self.pair_table):
-                    bar_sync(0, ET)
+                    self._bar_sync(0, ET)
                     # (a part without rows: its block belongs to the next expert or lies past the rows)
                     if (tidx < min(bm, 32) * 4) & (lim > 0):
                         word = cute.arch.load(
@@ -6082,7 +6101,7 @@ class GroupedGemm:
                             4,
                         )
                 else:
-                    bar_sync(0, ET)
+                    self._bar_sync(0, ET)
                     if (tidx < min(bm, 32) * 4) & (nbh < NT):
                         word = cute.arch.load(
                             smem_ptr(Uint32, sfo + 4 * tidx, 4), Uint32

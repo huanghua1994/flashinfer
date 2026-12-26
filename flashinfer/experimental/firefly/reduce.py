@@ -69,6 +69,22 @@ def _ld_words_pred(addr, pred, *, loc=None, ip=None):
     return words
 
 
+def mx_reduce_shape(topk: int, h: int, words: int):
+    """Choose a tile for long grouped reductions with aligned MX inputs.
+
+    Estimate one index, one weight and half a word per input element.
+    With enough register space per thread at full occupancy, widen both
+    loads and the tile. Keep two warps when only the narrow tile fits.
+    Above that budget, reduce the load count with one wide warp.
+    """
+    assert h % 512 == 0
+    if h % 1024 == 0 and topk * (16 // 2 + 2) <= words:
+        return 1024, 2, 16
+    if topk * (8 // 2 + 2) <= words:
+        return 512, 2, 8
+    return 512, 1, 16
+
+
 def reduce_shape(tokens: int, h: int = 2048):
     """(block, num_warps, vec) of the grouped reduction for ``tokens`` (the shape for h = 2048, see the module
     doc). For other h that shape is kept if its block divides h, else the widest block that does
@@ -280,3 +296,34 @@ class ReduceRoutes:
                 assumed_align=2 * width,
             )
             cute.arch.store(dst, r.load().ir_value())
+
+
+class CastAccum:
+    """Round fused FP32 sums to the caller's aligned BF16 output."""
+
+    def __init__(self, launch_pdl):
+        self.launch_pdl = launch_pdl
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, y: cute.Pointer, groups: Int32, stream):
+        self.kernel(x, y, groups).launch(
+            grid=[(groups + 7) // 8, 1, 1],
+            block=[256, 1, 1],
+            stream=stream,
+            use_pdl=use_pdl(self),
+        )
+
+    @cute.kernel
+    def kernel(self, x: cute.Pointer, y: cute.Pointer, groups: Int32):
+        bid, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        # Wait before the first load, including in a partially used CTA.
+        if cutlass.const_expr(self.launch_pdl):
+            cute.arch.griddepcontrol_wait()
+        if bid * 8 + tid // 32 < groups:
+            pos = (Int64(bid) * 256 + tid) * 8
+            src = cute.make_ptr(Float32, x.toint() + pos * 4, GMEM, assumed_align=16)
+            dst = cute.make_ptr(BFloat16, y.toint() + pos * 2, GMEM, assumed_align=16)
+            values = cute.make_rmem_tensor((8,), Float32)
+            cute.autovec_copy(cute.make_tensor(src, cute.make_layout(8)), values)
+            cute.arch.store(dst, values.load().to(BFloat16).ir_value())

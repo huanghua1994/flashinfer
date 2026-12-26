@@ -313,6 +313,11 @@ def test_mx_fused_accumulation_limit(topk, local, fused, fp32):
         g = layer._geometry(4096)
         assert g["long"] and g["wm_dn"]
         assert not g["two"] or g["mx_wide"]
+        props = torch.cuda.get_device_properties(layer.dev)
+        capacity = props.multi_processor_count * props.max_threads_per_multi_processor
+        limit = capacity * 8 // layer.H
+        assert layer.plan(limit).cast_queued
+        assert not layer.plan(limit + 1).cast_queued
 
 
 @pytest.mark.parametrize(
@@ -1379,12 +1384,37 @@ def test_mx_pair_weight_eviction(e, m, h, inter, fused, pdl, local, evict):
     assert not up.mx_pair_columns and up.acc_stages == 2
 
 
-@pytest.mark.parametrize("topk,vec", [(4, 8), (5, 16), (8, 16), (10, 8)])
-def test_mx_reduce_width(topk, vec):
-    """Replay with skipped routes and an output aligned to 16 bytes only."""
-    from flashinfer.experimental.firefly.reduce import ReduceRoutes
+def test_mx_reduce_budget():
+    """Exercise both live-word boundaries and a partial tile at each budget."""
+    from flashinfer.experimental.firefly.reduce import mx_reduce_shape
 
-    m, h = 4609, 2048
+    for budget, wide, narrow in [(32, 3, 5), (64, 6, 10)]:
+        assert mx_reduce_shape(wide, 2048, budget) == (1024, 2, 16)
+        assert mx_reduce_shape(wide, 1536, budget) == (512, 2, 8)
+        assert mx_reduce_shape(wide + 1, 2048, budget) == (512, 2, 8)
+        assert mx_reduce_shape(narrow, 2048, budget) == (512, 2, 8)
+        assert mx_reduce_shape(narrow + 1, 2048, budget) == (512, 1, 16)
+
+
+@pytest.mark.parametrize(
+    "topk,h,m,vec",
+    [
+        (4, 2048, 4609, 8),
+        (5, 2048, 4609, 16),
+        (6, 2048, 4609, 16),
+        (6, 1536, 4609, 16),
+        (6, 1280, 4609, 8),
+        (7, 2048, 4609, 16),
+        (8, 2048, 4609, 16),
+        (10, 2048, 4609, 8),
+        (11, 2048, 4609, 8),
+        (6, 1536, 16384, 16),
+    ],
+)
+def test_mx_reduce_width(topk, h, m, vec):
+    """Replay with skipped routes and an output aligned to 16 bytes only."""
+    from flashinfer.experimental.firefly.reduce import ReduceRoutes, mx_reduce_shape
+
     buf = torch.empty(m * h + 8, device="cuda", dtype=torch.bfloat16)
     out = buf[8:].view(m, h)
     assert out.data_ptr() % 32 == 16
@@ -1392,7 +1422,14 @@ def test_mx_reduce_width(topk, vec):
         128, m, h, 512, False, True, False, local=64, topk=topk, out=out
     )
     (red,) = [op for op in ops if isinstance(op, ReduceRoutes)]
-    assert red.vec == vec
+    if get_compute_capability(out.device) == (10, 7) and h % 512 == 0:
+        props = torch.cuda.get_device_properties(out.device)
+        words = props.regs_per_multiprocessor // props.max_threads_per_multi_processor
+        expected = mx_reduce_shape(topk, h, words)
+    else:
+        block = 512 if h % 512 == 0 else 256
+        expected = block, block // (vec * 32), vec
+    assert (red.block, red.num_warps, red.vec) == expected
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1854,6 +1891,72 @@ def test_mx_packed_contract():
             token_major=True,
             sum_f32=True,
         )
+
+
+@pytest.mark.parametrize("pdl", [True, False])
+@pytest.mark.parametrize("mask", [0, 0xFFFFFFFF])
+def test_mx_split_direct_replay(split_domains, monkeypatch, pdl, mask):
+    """Let either domain claim all tiles and reuse the counters across replays."""
+    from flashinfer.experimental.firefly import locality, moe
+    from flashinfer.experimental.firefly.direct import DirectGemm
+
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("Direct MX claims need SM107")
+    table = locality.SmTable((mask,) * 8, (1, 3))
+    monkeypatch.setattr(locality, "sm_table", lambda device: table)
+    e, topk, m, h, inter = 32, 16, 2, 2048, 512
+    layer = moe.CuteMoE(
+        e,
+        topk,
+        h,
+        inter,
+        max_tokens=m,
+        activation=SwiGLU(),
+        enable_pdl=pdl,
+        use_fused_finalize=True,
+        per_token_scale=False,
+        mx=True,
+    )
+    # Give each output tile a distinct, exactly representable factor.
+    powers = torch.exp2(torch.arange(h // 256, device="cuda").float())
+    columns = torch.cat((powers, -powers)).repeat_interleave(128)
+    weights = _repeated_weights(e, h, inter, True, columns)
+    for name in ("w1", "w1_sf", "w2", "w2_sf"):
+        weights[name] = torch.stack(weights[name].chunk(2, dim=-2))
+    q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
+    sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
+    ids = torch.arange(m * topk, device="cuda", dtype=torch.int32).view(m, topk)
+    route = dict(topk_ids=ids, topk_weights=torch.ones(m, topk, device="cuda"))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(q, sf, None, weights, **route)
+        plan = layer.plan(m, local=layer._weights(weights)[2])
+        ops = {id(fn): op for op, fn in moe._COMPILED.values()}
+        built = [ops[id(fn)] for fn, _ in plan.launches]
+        assert [op.die_mask for op in built if isinstance(op, DirectGemm)] == [
+            table.mask,
+            table.mask,
+        ]
+        assert plan.cast_queued == pdl
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(q, sf, None, weights, **route)
+        base = ids.clone()
+        for shift, n in enumerate((topk, 0, 3, topk)):
+            # Vary the product so stale intermediate rows cannot pass.
+            sf[0, 0], sf[1, 0] = 127 + shift, 126 - shift
+            ids.copy_(base)
+            ids[0, n:] = -1
+            ids[1, :n] = -1
+            layer.ws.bufs["mid"].zero_()
+            out.fill_(float("nan"))
+            graph.replay()
+            counts = (ids >= 0).sum(dim=1, keepdim=True)
+            scale = torch.exp2(sf[:, :1].float() - 127)
+            assert torch.equal(out, (32 * scale * counts * columns).bfloat16())
+            assert not layer.ws.bufs["claims"].any()
+    torch.cuda.current_stream().wait_stream(stream)
 
 
 def test_mx_split_paired_gather(split_domains, monkeypatch):

@@ -111,7 +111,7 @@ from .direct import DirectGemm, make_direct_descriptors
 from .gemm import GroupedGemm, MaxnregPatchUnused
 from .placement import OrderExperts, ScanCounts
 from .quantize import RouteInput
-from .reduce import ReduceRoutes, reduce_shape
+from .reduce import CastAccum, ReduceRoutes, mx_reduce_shape, reduce_shape
 from .router import SelectExperts
 from .scatter import BlockScales, Scatter, ScatterChunks
 from .schedule import (
@@ -128,6 +128,7 @@ from .schedule import (
     down_l2_tiles,
     gate_up_4th_stage,
     rotate_w256,
+    DIRECT_CTA_BYTES,
     direct_mx_stages,
     mx_column_pairs,
     mx_gather_32,
@@ -476,6 +477,7 @@ class Plan:
         self.m, self.fused_finalize = m, fused
         self.sched, self.mid_unit, self.rows = None, True, 0
         self.accum = None
+        self.cast_queued = False
         self.output = _arg("out", BF16)
         self.wts = None  # the routing kernel's copy of the caller's weights
         self.launches = []  # (compiled, argument specs: constants and _V)
@@ -691,11 +693,22 @@ class CuteMoE:
         # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, ...), on top of SM100's; with two locality
         # domains (always on sm_107a) the die rules of the architecture for weights split on the dies' memory
         self.sm107 = (props.major, props.minor) == (10, 7)
+        if self.sm107 and mx:
+            self.reduce_words = (
+                props.regs_per_multiprocessor // props.max_threads_per_multi_processor
+            )
         # BF16 atomic rounding errors grow with the number of additions.
         # Limit local fan-in to twelve for BF16 sums. Narrow outputs have
         # less averaging and reach the error budget first.
         self.sum_f32 = (
             mx and self.sm107 and use_fused_finalize and min(self.E, topk) > 12
+        )
+        # One warp converts 256 values. Leave larger grids to the
+        # regular copy once a single resident wave no longer covers it.
+        self.cast_groups = (
+            self.sms * (props.max_threads_per_multi_processor // 256) * 8
+            if self.sum_f32 and self.enable_pdl
+            else 0
         )
         self.ld = self.sm107 or locality.supported(self.dev)
         # MX uses its own row and column choices. The architecture's
@@ -851,7 +864,11 @@ class CuteMoE:
                 stages = (self.cta_smem - 3072) // ((bm + 128) * 128 + 2 * 512)
                 if min(H, self.I) > stages * 128:
                     bk = 128
-            gu = Tiles(256 if long else 128, 128 if bm == 64 and overlap else bk, 2)
+            # Thin gathers can reuse the same boxes with smaller K tiles.
+            thin = self.sm107 and bm == 16
+            gu = Tiles(
+                256 if long else 128, 128 if thin or (bm == 64 and overlap) else bk, 2
+            )
             down = Tiles(128, bk if self.I % bk == 0 else 128, 2)
             s = Schedule(False, bm, gu, down, False, not long)
         g = dict(s=s, routes=m * T)
@@ -1095,6 +1112,7 @@ class CuteMoE:
                 mid=routes * (self.I // self.x_pack if unit else N1),
                 mid_sf=routes * (self.I // (4 * self.sf_vec)) * 512 if unit else 0,
                 routed=accum if fused else (routes + 1) * H * 2,
+                claims=16 if self.mx and self.sm107 else 0,
             )
             return sz
         rows, tiles, bm, long = g["rows"], g["tiles"], g["bm"], g["long"]
@@ -1233,6 +1251,15 @@ class CuteMoE:
             self._build_direct(pl, b)
         else:
             self._build_grouped(pl, b)
+        groups = m * (self.H // 256)
+        if pl.accum is not None and groups <= self.cast_groups:
+            pl.cast_queued = True
+            self._add(
+                pl,
+                CastAccum(self.enable_pdl),
+                [pl.output, _arg("out", BF16), I32(groups)],
+                b.stream,
+            )
         return pl
 
     def _build_direct(self, pl, b):
@@ -1305,6 +1332,34 @@ class CuteMoE:
                 ],
                 stream,
             )
+
+        def row_scale_or_counter(op, offset, scales):
+            # Below one gate/up block per SM the cost of claiming is
+            # exposed without enough weight traffic to amortize it.
+            if not self.sm107 or routes * (N1 // 128) < self.sms:
+                return scales
+            if not (op.mx_k64 and op.wsplit and routes * (op.n // 128) < 32768):
+                return scales
+            # Use gate/up transfer bytes as a lower bound on its full
+            # prefetch footprint. Down can overlap the gate/up work.
+            if (
+                op.act
+                and 2 * (op.kt * op.stage_bytes + DIRECT_CTA_BYTES) <= self.sm_bytes
+            ):
+                return scales
+            # A two-stage down pipeline exposes the cost of claiming
+            # before the first weight prefetch.
+            if not op.act and op.stages <= 2:
+                return scales
+            if op.n % 256 or not op.unit_a_gs or op.x_quant:
+                return scales
+            table = locality.sm_table(self.dev)
+            if table is None:
+                return scales
+            op.die_mask = tuple(table.mask)
+            buf = ws.view("claims", (4,), torch.int32)
+            return _ptr(buf[offset : offset + 1], I32, 4)
+
         # no L2 evict_first on the direct path (the grouped paths: weight_evict)
         gu = DirectGemm(
             N1,
@@ -1337,7 +1392,9 @@ class CuteMoE:
             pl,
             gu,
             [
-                _arg("gs", F32, 4) if inline else _ptr(gs, F32),
+                row_scale_or_counter(
+                    gu, 2, _arg("gs", F32, 4) if inline else _ptr(gs, F32)
+                ),
                 _arg("w1_gs", F32),
                 _arg("ids", I32),
                 _ptr(mid, mid_t),
@@ -1384,7 +1441,7 @@ class CuteMoE:
             pl,
             dn,
             [
-                _arg("w2_gs", F32),
+                row_scale_or_counter(dn, 3, _arg("w2_gs", F32)),
                 _arg("w2_gs", F32),
                 _arg("ids", I32),
                 pl.output if fused else _ptr(routed, BF16),
@@ -2426,18 +2483,17 @@ class CuteMoE:
         if fused or (g["check_rows"] and not g["mx_wide"]):
             return
         rblock, rwarps, rvec = reduce_shape(m, H)
-        # One warp covers 512 columns with half as many index and weight loads.
-        # Short route lists gain little. Above 64 live input words per thread
-        # the register pressure costs more than the wider loads save.
         if (
             self.mx
             and g["long"]
             and rvec == 8
-            and 4 < T <= 8
             and H % 512 == 0
             and v.routed.data_ptr() % 32 == 0
         ):
-            rblock, rwarps, rvec = 512, 1, 16
+            if self.sm107:
+                rblock, rwarps, rvec = mx_reduce_shape(T, H, self.reduce_words)
+            elif 4 < T <= 8:
+                rblock, rwarps, rvec = 512, 1, 16
         # (a skipped route has inverse -1, the zero row in front of routed, and weight 0)
         clear = E if c.ranked else 0
         red = ReduceRoutes(
@@ -2837,7 +2893,7 @@ class CuteMoE:
             try:
                 for (compiled, _), a in zip(pl.launches, args, strict=False):
                     compiled(*a, stream)
-                if pl.accum is not None:
+                if pl.accum is not None and not pl.cast_queued:
                     out.copy_(pl.accum)
             except BaseException:
                 # a launch raised after earlier ones were queued: the counts those leave for later kernels of the

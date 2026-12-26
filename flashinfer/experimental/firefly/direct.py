@@ -176,6 +176,7 @@ class DirectGemm:
 
     mx = False
     mx_k64 = False
+    die_mask: tuple[int, ...] = ()
     sum_f32 = False
     relu2 = False
     sliced_w = False
@@ -345,7 +346,12 @@ class DirectGemm:
 
         self.storage = Storage
         rows = (routes + self.rpr - 1) // self.rpr
-        a_gs = cute.make_tensor(a_gs_ptr, cute.make_layout(rows))
+        assert not self.die_mask or (self.unit_a_gs and not self.x_quant)
+        # A claim counter occupies the otherwise unused row-scale slot
+        # only on the unit-scale MX path.
+        a_gs = cute.make_tensor(
+            a_gs_ptr, cute.make_layout(1 if self.die_mask else rows)
+        )
         w_gs = cute.make_tensor(w_gs_ptr, cute.make_layout(num_experts))
         ids = cute.make_tensor(ids_ptr, cute.make_layout(routes))
         descs = cute.make_tensor(desc_ptr, cute.make_layout(64))
@@ -434,7 +440,7 @@ class DirectGemm:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         route, nb, _ = cute.arch.block_idx()
-        if cutlass.const_expr(self.wsplit):
+        if cutlass.const_expr(self.wsplit and not self.die_mask):
             nb = (nb % 2) * (self.n // 256) + nb // 2
         smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(self.storage)
@@ -461,17 +467,56 @@ class DirectGemm:
                     prefetch_tensormap(
                         desc.toint() + (256 if self.inline_input else 128) * d
                     )
+        if cutlass.const_expr(len(self.die_mask) > 0):
+            # The inline first grid cannot claim until the previous call ends.
+            # All other predecessors wait before triggering this grid.
+            if cutlass.const_expr(self.inline_input):
+                cute.arch.griddepcontrol_wait()
+            claim = a_gs.iterator
+            scratch = smem_ptr(Int32, st.qscr.data_ptr().toint(), 4)
+            if tidx == 32:
+                sm = Int32(cute.arch.smid())
+                word = Int32(0)
+                for i, mask in enumerate(self.die_mask):
+                    word = cutlass.select_(
+                        sm // 32 == i,
+                        Int32(mask - (1 << 32) if mask >= 1 << 31 else mask),
+                        word,
+                    )
+                domain = (word >> (sm % 32)) & 1
+                inc = Int32(1) << (16 * domain)
+                old = cute.arch.atomic_add(claim, inc, sem="relaxed", scope="gpu")
+                low = old & 65535
+                high = old >> 16
+                nr, _, _ = cute.arch.grid_dim()
+                total = nr * (self.n // 128)
+                # Opposite ends of a single list cover every tile even when
+                # the two domains receive different numbers of blocks.
+                ticket = Int32(cutlass.select_(domain == 0, low, total - 1 - high))
+                cute.arch.store(scratch, ticket)
+                if low + high == total - 1:
+                    cute.arch.atomic_add(
+                        claim, Int32(0) - old - inc, sem="relaxed", scope="gpu"
+                    )
         if warp == 0:
             cute.arch.alloc_tmem(self.tmem_cols, holding)
         cute.arch.barrier()
         tmem_base = st.tmem_holding.get_tensor(cute.make_layout(1))[0]
+        if cutlass.const_expr(len(self.die_mask) > 0):
+            ticket_value = cute.make_tensor(scratch, cute.make_layout(1))[0]
+            half = self.n // 256
+            band = ticket_value // half
+            actual_routes, _, _ = cute.arch.grid_dim()
+            side = Int32(band >= actual_routes)
+            route = band - side * actual_routes
+            nb = side * half + ticket_value % half
         cute.arch.barrier()
         if warp == 0:
             cute.arch.relinquish_tmem_alloc_permit()
         row = route // self.rpr
         if cutlass.const_expr(not self.trigger_late):
             cute.arch.griddepcontrol_launch_dependents()
-        if cutlass.const_expr(self.inline_input):
+        if cutlass.const_expr(self.inline_input and not self.die_mask):
             # First kernel of the chain. Wait for the caller's ids before using
             # them, and before allowing down to read them ahead of its wait.
             cute.arch.griddepcontrol_wait()
