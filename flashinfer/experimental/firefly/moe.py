@@ -2258,16 +2258,22 @@ class CuteMoE:
             die = kw.get("die")
             if die is not None and not long and self.E_total != E:
                 kw["exit_if_no_rows"] = True
-            # Equal list lengths keep both domains near the same
-            # activation rows. With two row blocks per weight load
-            # the cost of remote pairs is amortized one turn sooner.
+            # Equal lists keep the domains near the same activation rows.
+            # For packed split weights the shorter tail can offset remote
+            # reads even with few pipeline turns. Otherwise, two row blocks
+            # per weight load amortize remote reads one turn sooner.
             if (
                 die is not None
                 and die.counts[0] != die.counts[1]
                 and long
-                and not g["wm_gu"]
                 and wm2
-                and k2 >= (3 if g["mx_wide"] else 4) * dn.stages * dn.block_k
+                and (
+                    (self.sm107 and b.local.w2_split and not fused)
+                    or (
+                        not g["wm_gu"]
+                        and k2 >= (3 if g["mx_wide"] else 4) * dn.stages * dn.block_k
+                    )
+                )
             ):
                 kw["even_domains"] = True
             return _GemmSpec(dn, kw, wname)

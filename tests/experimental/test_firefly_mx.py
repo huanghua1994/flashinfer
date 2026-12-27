@@ -244,6 +244,47 @@ def _reference(pack, w1, w2, gated, offset):
     return result
 
 
+@pytest.mark.parametrize("m,bm", [(113, 16), (223, 32)])
+def test_mx_tile_table(m, bm):
+    """Check tile indices, row limits and route offsets across empty experts."""
+    from flashinfer.experimental.firefly.moe import CuteMoE
+
+    e, topk, h, inter = 67, 4, 512, 384
+    layer = CuteMoE(e, topk, h, inter, max_tokens=m, per_token_scale=False, mx=True)
+    geometry = layer._geometry(m)
+    assert geometry["bm"] == bm
+    stride = geometry["mb"]
+    weights = _repeated_weights(e, h, inter, True)
+    q = torch.ones(m, h, device="cuda").to(torch.float8_e4m3fn)
+    sf = torch.full((m, h // 32), 127, dtype=torch.uint8, device="cuda")
+    ids = torch.full((m, topk), e, device="cuda", dtype=torch.int32)
+    # The first two experts share a scan lane. The final expert occupies
+    # two tiles in the last lane with any routes.
+    ids[: bm - 1, 0] = 1
+    ids[bm - 1 : 2 * bm - 1, 0] = 32
+    ids[2 * bm - 1 : 3 * bm, 0] = e - 1
+    ids[3 * bm, 0] = 2
+    out = layer(
+        q,
+        sf,
+        None,
+        weights,
+        topk_ids=ids,
+        topk_weights=torch.ones(m, topk, device="cuda"),
+    )
+    assert torch.all(out[: 3 * bm + 1] == 32)
+    assert torch.all(out[3 * bm + 1 :] == 0)
+
+    def table(name, n=5):
+        return layer.ws.view(name, (n,), torch.int32).tolist()
+
+    assert table("count", 1) == [5 * bm]
+    assert table("experts") == [1, 2, 32, e - 1, e - 1]
+    assert table("limits") == [bm - 1, bm + 1, 3 * bm, 4 * bm + 1, 4 * bm + 1]
+    last = (e - 1) * stride
+    assert table("tbase") == [stride, 2 * stride, 32 * stride, last, last + bm]
+
+
 @pytest.mark.parametrize("experts", [3, 6])
 def test_mx_scan_counts(experts):
     """Check independent expert prefixes, including a partial final scan step."""
@@ -1979,7 +2020,7 @@ def test_mx_split_paired_gather(split_domains, monkeypatch):
 
 @pytest.mark.parametrize("inter", [2048, 3072, 4096])
 def test_mx_split_wide_down(split_domains, monkeypatch, inter):
-    """Replay both quota policies on the same uneven domain map."""
+    """Check pair quotas for two row blocks on an uneven domain map."""
     from flashinfer.experimental.firefly import schedule_die
     from flashinfer.experimental.firefly.gemm import GroupedGemm
 
@@ -1989,8 +2030,9 @@ def test_mx_split_wide_down(split_domains, monkeypatch, inter):
     )
     up, down = [op for op in ops if isinstance(op, GroupedGemm)]
     assert up.two_cta and up.token_major and up.even_domains
-    assert down.die and down.row_blocks == 2
-    assert down.even_domains == (down.kt >= 3 * down.stages)
+    assert down.die and down.wm2 and down.row_blocks == 2
+    sm107 = get_compute_capability(torch.device("cuda")) == (10, 7)
+    assert down.even_domains == (sm107 or down.kt >= 3 * down.stages)
 
 
 def test_mx_split_token_up(split_domains, monkeypatch):
@@ -2025,7 +2067,8 @@ def test_mx_split_single_row_down(split_domains, monkeypatch, inter, equal, m):
     assert up.token_major and up.die
     assert down.wm2 and down.row_blocks == 1
     assert down.die
-    assert down.even_domains == (not equal and down.kt >= 4 * down.stages)
+    sm107 = get_compute_capability(torch.device("cuda")) == (10, 7)
+    assert down.even_domains == (not equal and (sm107 or down.kt >= 4 * down.stages))
 
 
 def test_mx_split_column_replay(split_domains):

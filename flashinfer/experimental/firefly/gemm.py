@@ -10,8 +10,7 @@ Structure:
   4 weight-major), then one warp each for MMA and TMA loads; the worker warpgroup is padded to 4 warps
   (the activation scale warps of ``x_sf_gather`` take the padding warps);
 - registers: ``.maxnreg 128`` at launch; the workers (with the gather warpgroup of ``x_gather`` / ``route_rows``)
-  ``setmaxnreg`` 32 (48: ``worker_regs``), the epilogue gets the rest up to 256 (``regs_epi``: 176 with 8 epilogue
-  warps, 224 with 4, more beside a gather warpgroup);
+  use ``setmaxnreg`` to keep 32, 48 or 64 registers, the epilogue gets the rest up to 256 per thread;
 - shared memory: operand rings, the epilogue scratch, scale rings, then barriers; in TMEM the accumulator(s)
   (``acc_stages``) followed by the weight then activation scale columns;
 - synchronization: raw mbarriers with explicit counts and phases, the accumulator is released by one thread
@@ -1394,14 +1393,15 @@ class GroupedGemm:
             # Keep eight 64-bit token addresses live alongside the domain
             # state instead of rebuilding them on every K step.
             worker_regs = 48
+        workers = 4 + self.G
+        budget = self.MAXNREG * (self.D + workers)
+        if mx and _target_sm107() and act and x_gather and x_sf_gather == 2:
+            # The route gather can keep more addresses and tile counts live
+            # once the epilogue reaches its per-thread register limit.
+            spare = budget - 256 * self.D
+            worker_regs = max(worker_regs, spare // workers // 8 * 8)
         self.regs_worker = worker_regs
-        self.regs_epi = min(
-            256,
-            (self.MAXNREG * (self.D + 4 + self.G) - worker_regs * (4 + self.G))
-            // self.D
-            // 8
-            * 8,
-        )
+        self.regs_epi = min(256, (budget - worker_regs * workers) // self.D // 8 * 8)
         # Bytes per stage
         # TMA counts packed weight bytes. K32 expands each E2M1
         # element to a byte in shared memory while K64 keeps it packed.
@@ -3725,7 +3725,12 @@ class GroupedGemm:
             cute.make_ptr(Int32, gtbp.toint(), cute.AddressSpace.gmem, assumed_align=4),
             cute.make_layout(1 << 30),
         )
-        cnt, pc = [], []
+        # Tile coordinates avoid divisions when writing table indices.
+        # Keep the padded-row scan for other pipelines to preserve code generation.
+        by_tile = cutlass.const_expr(self.mx and _target_sm107())
+        units = 1 if by_tile else BM  # scan units per tile
+        rows = BM if by_tile else 1  # rows per scan unit
+        cnt, span = [], []
         for j in cutlass.range_constexpr(EPL):
             e = EPL * lane + j
             c = Int32(0)
@@ -3738,37 +3743,40 @@ class GroupedGemm:
                     )
                 )
             cnt.append(c)
-            pc.append((c + BM - 1) // BM * BM)
+            if cutlass.const_expr(by_tile):
+                span.append(Int32(Uint32(c + BM - 1) // BM))
+            else:
+                span.append((c + BM - 1) // BM * BM)
         if cutlass.const_expr(self.count_active):
             active = Int32(0)
             for j in cutlass.range_constexpr(EPL):
                 active = active + Int32(cnt[j] > 0)
             active = cute.arch.warp_reduction_sum(active)
-        v = pc[0]
+        v = span[0]
         for j in cutlass.range_constexpr(1, EPL):
-            v = v + pc[j]
+            v = v + span[j]
         incl = v
         for d in cutlass.range_constexpr(5):
             u = cute.arch.shuffle_sync_up(incl, offset=1 << d)
             incl = incl + Int32(cutlass.select_(lane >= (1 << d), u, Int32(0)))
         base = [incl - v]
         for j in cutlass.range_constexpr(1, EPL):
-            base.append(base[j - 1] + pc[j - 1])
+            base.append(base[j - 1] + span[j - 1])
         pub = bidx == 0
         for j in cutlass.range_constexpr(EPL):
-            first = base[j] // BM
+            first = base[j] // units
             e = EPL * lane + j
             for i in cutlass.range(
-                pc[j] // BM, unroll=1
+                span[j] // units, unroll=1
             ):  # experts past E have no routes
                 sexp[first + i] = e
-                slim[first + i] = base[j] + cnt[j]
+                slim[first + i] = base[j] * rows + cnt[j]
                 stb[first + i] = e * M + i * BM
                 if pub:
                     gexp[first + i] = e
-                    glim[first + i] = base[j] + cnt[j]
+                    glim[first + i] = base[j] * rows + cnt[j]
                     gtb[first + i] = e * M + i * BM
-        total = cute.arch.shuffle_sync(incl, 31)
+        total = cute.arch.shuffle_sync(incl, 31) * rows
         scount[0] = total
         if cutlass.const_expr(self.count_active):
             if lane == 0:
