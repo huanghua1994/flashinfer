@@ -4692,6 +4692,11 @@ class GroupedGemm:
         cols = 64 if self.gated else 32
         width = self.out_cols
         blocks = 128 // cols
+        # On paired K64 ReLU tiles, guard each block separately so the
+        # compiler can interleave conversions and stores. A single CTA
+        # can spill with this schedule. The width is a multiple of 128,
+        # so all four predicates agree with the packed scale guard.
+        segmented = self.mx_k64 and self.two_cta and not self.gated
         sf_type = cutlass.Uint16 if self.gated else Uint32
         tile_idx = Int32(0)
         # Each domain owns half of every row block. Walk its local
@@ -4719,56 +4724,66 @@ class GroupedGemm:
             self._bar_sync(0, self.epi_threads)
             self._release_acc(acc_free, None, tidx)
             first = (2 * nb + group) * blocks
-            if (row < limit) & (first * 32 < width):
+            valid = row < limit
+            if cutlass.const_expr(not segmented):
+                valid = valid & (first * 32 < width)
+            if valid:
                 dst = out.iterator.toint() + Int64(row) * width + first * 32
                 codes = Uint32(0)
                 for j in cutlass.range_constexpr(blocks):
-                    y = []
-                    for i in cutlass.range_constexpr(16):
-                        if cutlass.const_expr(self.gated):
-                            k = j * cols + 16 * (i // 4) + 2 * (i % 4)
-                            y.extend(
-                                swiglu_wm_pair(
-                                    Float32(1),
-                                    acc[k],
-                                    acc[k + 1],
-                                    acc[k + 8],
-                                    acc[k + 9],
+                    if ((first + j) * 32 < width) | (not segmented):
+                        y = []
+                        for i in cutlass.range_constexpr(16):
+                            if cutlass.const_expr(self.gated):
+                                k = j * cols + 16 * (i // 4) + 2 * (i % 4)
+                                y.extend(
+                                    swiglu_wm_pair(
+                                        Float32(1),
+                                        acc[k],
+                                        acc[k + 1],
+                                        acc[k + 8],
+                                        acc[k + 9],
+                                    )
                                 )
-                            )
+                            else:
+                                k = j * cols + 2 * i
+                                y.extend(
+                                    relu2_bf16_pair(Float32(1), acc[k], acc[k + 1])
+                                )
+                        peak = Float32(0)
+                        if cutlass.const_expr(self.gated):
+                            for i in cutlass.range_constexpr(32):
+                                peak = cute.arch.fmax(peak, cute.math.absf(y[i]))
                         else:
-                            k = j * cols + 2 * i
-                            y.extend(relu2_bf16_pair(Float32(1), acc[k], acc[k + 1]))
-                    peak = Float32(0)
-                    if cutlass.const_expr(self.gated):
-                        for i in cutlass.range_constexpr(32):
-                            peak = cute.arch.fmax(peak, cute.math.absf(y[i]))
-                    else:
-                        # ReLU squared and BF16 rounding are monotone. Reduce
-                        # the accumulators in parallel with the activation.
-                        for i in cutlass.range_constexpr(32):
-                            peak = cute.arch.fmax(peak, acc[j * cols + i])
-                        peak = relu2_bf16_pair(Float32(1), peak, peak)[0]
-                    code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
-                    inv = ue8m0_to_inv_scale_fast(code)
-                    codes = codes | (Uint32(code) << (8 * j))
-                    # A lane owns a full 32-byte MX block. Both the workspace
-                    # row stride and the block offset preserve its alignment.
-                    words = cute.make_rmem_tensor((8,), Uint32)
-                    for i in cutlass.range_constexpr(8):
-                        k = 4 * i
-                        a = mul_f32x2(y[k], y[k + 1], inv, inv)
-                        b = mul_f32x2(y[k + 2], y[k + 3], inv, inv)
-                        lo = cvt_e4m3x2(a[0], a[1])[0]
-                        hi = cvt_e4m3x2(b[0], b[1])[0]
-                        words[i] = lo | (hi << 16)
-                    ptr = cute.make_ptr(
-                        Uint32, dst + j * 32, cute.AddressSpace.gmem, assumed_align=32
-                    )
-                    cute.arch.store(ptr, words.load().ir_value())
-                offset = (Int64(mb) * (width // 128) + first // 4) * 512
-                offset += 16 * (r % 32) + 4 * (r // 32) + first % 4
-                st_global(osf.toint() + offset, codes, sf_type, blocks)
+                            # ReLU squared and BF16 rounding are monotone. Reduce
+                            # the accumulators in parallel with the activation.
+                            for i in cutlass.range_constexpr(32):
+                                peak = cute.arch.fmax(peak, acc[j * cols + i])
+                            peak = relu2_bf16_pair(Float32(1), peak, peak)[0]
+                        code = float_to_ue8m0_fast(peak * Float32(1.0 / 448.0))
+                        inv = ue8m0_to_inv_scale_fast(code)
+                        codes = codes | (Uint32(code) << (8 * j))
+                        # A lane owns a full 32-byte MX block. Both the workspace
+                        # row stride and the block offset preserve its alignment.
+                        words = cute.make_rmem_tensor((8,), Uint32)
+                        for i in cutlass.range_constexpr(8):
+                            k = 4 * i
+                            a = mul_f32x2(y[k], y[k + 1], inv, inv)
+                            b = mul_f32x2(y[k + 2], y[k + 3], inv, inv)
+                            lo = cvt_e4m3x2(a[0], a[1])[0]
+                            hi = cvt_e4m3x2(b[0], b[1])[0]
+                            words[i] = lo | (hi << 16)
+                        ptr = cute.make_ptr(
+                            Uint32,
+                            dst + j * 32,
+                            cute.AddressSpace.gmem,
+                            assumed_align=32,
+                        )
+                        cute.arch.store(ptr, words.load().ir_value())
+                if (first * 32 < width) | (not segmented):
+                    offset = (Int64(mb) * (width // 128) + first // 4) * 512
+                    offset += 16 * (r % 32) + 4 * (r // 32) + first % 4
+                    st_global(osf.toint() + offset, codes, sf_type, blocks)
             tile += step
             tile_idx += 1
 

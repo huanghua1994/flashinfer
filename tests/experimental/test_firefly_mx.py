@@ -1149,14 +1149,14 @@ def test_mx_down_pair_routes(gated, h, inter, fused, wide):
 @pytest.mark.parametrize("fused", [False, True])
 def test_mx_relu_paired_tail(fused):
     """Check both weight halves and the final 128-column projection."""
-    from flashinfer.experimental.firefly.moe import CuteMoE
+    from flashinfer.experimental.firefly import moe
     from flashinfer.fused_moe import FireflyMxfp8Mxfp4Config, ReLU2
 
     e, h, inter = 40, 1024, 2432
     m = e * 240
     backend = FireflyMxfp8Mxfp4Config()
     act = ReLU2()
-    layer = CuteMoE(
+    layer = moe.CuteMoE(
         e,
         1,
         h,
@@ -1179,7 +1179,8 @@ def test_mx_relu_paired_tail(fused):
     w1 = torch.zeros(e, inter, h, device="cuda", dtype=torch.bfloat16)
     w2 = torch.zeros(e, h, inter, device="cuda", dtype=torch.bfloat16)
     w1[:, :, 0] = factor
-    w2[:, cols, cols % inter] = 1
+    # Include the last four MX blocks in the final output for both reductions.
+    w2[:, cols, inter - h + cols] = 1
     view = backend.prepare_weights(
         w1,
         w2,
@@ -1198,6 +1199,7 @@ def test_mx_relu_paired_tail(fused):
             assert g["mx_wide"] and g["wm_dn"] and not g["dpair"]
         if size == m and fused:
             assert not g["mx_wide"] and g["dpair"]
+        layer.ws.bufs["q2"].fill_(0x7F)
         layer.ws.bufs["sf2"].fill_(255)
         output = layer(
             q[:size],
@@ -1207,17 +1209,26 @@ def test_mx_relu_paired_tail(fused):
             topk_ids=ids[:size, None],
             topk_weights=torch.ones(size, 1, device="cuda"),
         )
+        if g["two"]:
+            plan = layer.plan(size, local=layer._weights(view)[2])
+            ops = {id(fn): op for op, fn in moe._COMPILED.values()}
+            built = [ops[id(fn)] for fn, _ in plan.launches]
+            (up,) = [op for op in built if isinstance(op, moe.GroupedGemm) and op.act]
+            assert up.token_major and up.two_cta and up.n_tail
+            assert up.mx_k64 == layer.sm107
         mid = (x[:size, :1].float() * factor[ids[:size].long()]).square()
-        assert torch.equal(output, mid[:, cols % inter].bfloat16())
+        assert torch.equal(output, mid[:, -h:].bfloat16())
+        values = layer.ws.view("q2", (g["rows"], inter))
+        raw = layer.ws.view("sf2", (g["rows"] // g["bm"], 128, inter // 32))
+        # A store past the last valid group can clobber the next padded row.
+        assert (values != 0x7F).sum() == size * inter
+        assert (raw != 255).sum() == size * (inter // 32)
         if not fused:
             expected, scale = _quant8(mid)
             order = layer.ws.view("inverse", (size,), torch.int32).long()
-            values = layer.ws.view("q2", (g["rows"], inter))
-            raw = layer.ws.view("sf2", (g["rows"] // g["bm"], 128, inter // 32))
             actual = _unswizzle(raw)
             assert torch.equal(values[order], expected.view(torch.uint8))
             assert torch.equal(actual[order // g["bm"], order % g["bm"]], scale)
-            assert (actual != 255).sum() == size * (inter // 32)
 
 
 @pytest.mark.parametrize(
